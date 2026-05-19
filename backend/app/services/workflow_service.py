@@ -2,7 +2,7 @@
 """
 Workflow orchestration service — DynamoDB-backed state management layer.
 
-Wraps CloudWatchJiraKBRemediationGraph (workflow_graph.py) with a persistence
+Wraps CloudWatchYouTrackKBRemediationGraph (workflow_graph.py) with a persistence
 layer that makes workflow state durable across ECS container restarts.
 
 DynamoDB key conventions (all items share the CHAT_REQUESTS_TABLE table):
@@ -17,10 +17,10 @@ Crash-safety pattern (put-then-delete):
   find the new item and re-present it to the operator.
 
 Step results accumulation:
-  step_results is a dict keyed by step name ("jira", "kb_search", "remediation", etc.)
+  step_results is a dict keyed by step name ("youtrack", "kb_search", "remediation", etc.)
   and is persisted on the workflow DynamoDB item after each approved step.  Each
   subsequent step receives the full accumulated dict so it can reference earlier results
-  (e.g., remediation reads kb_search.kb_results; closure reads jira.response).
+  (e.g., remediation reads kb_search.kb_results; closure reads youtrack.response).
 """
 
 import os
@@ -34,7 +34,7 @@ from decimal import Decimal
 
 logger = logging.getLogger(__name__)
 
-from app.services.workflow_graph import CloudWatchJiraKBRemediationGraph
+from app.services.workflow_graph import CloudWatchYouTrackKBRemediationGraph
 from app.core.workspace_context import get_workspace_context
 
 # DynamoDB table for workflow state (reuses chat requests table)
@@ -88,7 +88,7 @@ class WorkflowService:
                 customer_session = self.workspace.get_current_session()
 
             # Create session-aware workflow graph
-            workflow_graph = CloudWatchJiraKBRemediationGraph(customer_session=customer_session)
+            workflow_graph = CloudWatchYouTrackKBRemediationGraph(customer_session=customer_session)
             
             # Start workflow (graph returns stub, we use caller's has_alarm instead)
             workflow_id, result = workflow_graph.start_workflow(query)
@@ -132,10 +132,10 @@ class WorkflowService:
                 # Full automation mode: single confirmation card
                 if full_automation:
                     approval_data["type"] = "full_auto"
-                    approval_data["disclaimer"] = "This will automatically execute: Jira ticket creation → KB search → Remediation → Alarm verification → Ticket closure"
+                    approval_data["disclaimer"] = "This will automatically execute: YouTrack ticket creation → KB search → Remediation → Alarm verification → Ticket closure"
                 else:
                     # Step-by-step mode: individual approval cards
-                    approval_data["type"] = "jira"
+                    approval_data["type"] = "youtrack"
                 
                 approval_item = {
                     "request_id": f"approval-{workflow_id}",
@@ -240,15 +240,15 @@ class WorkflowService:
             if account_name and account_name != "default":
                 self.workspace.set_current_account(account_name)
                 customer_session = self.workspace.get_current_session()
-            workflow_graph = CloudWatchJiraKBRemediationGraph(customer_session=customer_session)
+            workflow_graph = CloudWatchYouTrackKBRemediationGraph(customer_session=customer_session)
 
             # Map step types to human-readable names
             step_names = {
-                "jira": "Jira Ticket Creation",
+                "youtrack": "YouTrack Ticket Creation",
                 "kb_search": "Knowledge Base Search",
                 "remediation": "Remediation Execution",
                 "verification": "Alarm Verification",
-                "closure": "Jira Ticket Closure"
+                "closure": "YouTrack Ticket Closure"
             }
             
             # update_approval advances the workflow to the next step by writing the new
@@ -359,7 +359,7 @@ class WorkflowService:
                 }
 
             elif step_type == "closure":
-                result = await workflow_graph.close_jira_ticket(workflow_id, query, account_name, step_results, session_id=session_id)
+                result = await workflow_graph.close_youtrack_issue(workflow_id, query, account_name, step_results, session_id=session_id)
                 save_step_result("closure", result)
                 update_approval(None)  # Remove approval, workflow complete
                 return {
@@ -475,7 +475,7 @@ class WorkflowService:
             if account_name and account_name != "default":
                 self.workspace.set_current_account(account_name)
                 customer_session = self.workspace.get_current_session()
-            workflow_graph = CloudWatchJiraKBRemediationGraph(customer_session=customer_session)
+            workflow_graph = CloudWatchYouTrackKBRemediationGraph(customer_session=customer_session)
 
             # Execute full automation (now async)
             result = await workflow_graph.execute_full_automation(

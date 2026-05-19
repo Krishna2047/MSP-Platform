@@ -11,7 +11,7 @@ and still owns two responsibilities that the Pydantic layer does not cover:
 2. **Agent prompt constants** — the LLM system-prompt strings used by each
    specialist agent are defined here rather than in ``config.py`` because they
    are large, multi-line strings that benefit from being co-located with the
-   other runtime tunables (MODEL, JIRA_URL, …) they reference.
+   other runtime tunables (MODEL, YOUTRACK_URL, …) they reference.
 
 Relationship to ``config.py``:
 - ``config.py`` / ``Settings`` is the authoritative source for strongly-typed,
@@ -54,12 +54,11 @@ MODEL = os.getenv('MODEL', 'global.anthropic.claude-haiku-4-5-20251001-v1:0')
 BEDROCK_KNOWLEDGE_BASE_ID = os.getenv('BEDROCK_KNOWLEDGE_BASE_ID', '')
 
 # =============================================================================
-# Jira Integration Configuration
+# YouTrack Integration Configuration
 # =============================================================================
-JIRA_URL = os.getenv('JIRA_URL', '')
-JIRA_EMAIL = os.getenv('JIRA_EMAIL', '')
-JIRA_API_TOKEN = os.getenv('JIRA_API_TOKEN', '')
-JIRA_PROJECT_KEY = os.getenv('JIRA_PROJECT_KEY', '')
+YOUTRACK_URL = os.getenv('YOUTRACK_URL', '')
+YOUTRACK_TOKEN = os.getenv('YOUTRACK_TOKEN', '')
+YOUTRACK_PROJECT_ID = os.getenv('YOUTRACK_PROJECT_ID', 'MSP')
 UNRESOLVED_TICKET_EMAIL = os.getenv('UNRESOLVED_TICKET_EMAIL', '')
 
 # =============================================================================
@@ -96,41 +95,41 @@ CLOUDWATCH_PROMPT = """You are an expert AWS CloudWatch assistant. When providin
         """
 
 
-# System prompt for the Jira specialist agent.
-# f-string so JIRA_PROJECT_KEY and JIRA_URL are baked in at import time,
+# System prompt for the YouTrack specialist agent.
+# f-string so YOUTRACK_PROJECT_ID and YOUTRACK_URL are baked in at import time,
 # avoiding repeated env lookups and keeping prompts self-contained.
 # Includes explicit closure-guard instructions to prevent the agent from
-# issuing redundant API calls after a ticket is already resolved.
-JIRA_PROMPT = f"""
-            You are an expert Jira assistant. When working with Jira tickets:
-            1. Always use the available Jira tools to create actual tickets
-            2. When creating tickets, ALWAYS specify the project_key as "{JIRA_PROJECT_KEY}"
-            3. Create clear, well-structured tickets with proper titles and descriptions
-            4. **ISSUE TYPE RETRY - AUTOMATIC FALLBACK:**
-               - Try "Task" first, then "Issue", then "Story" if you get "invalid issue type" errors
-               - Don't give up after first failure - automatically retry with next type
-               - Only report complete failure if ALL types fail
-            5. Include all relevant details in ticket descriptions
-            6. Always confirm successful ticket creation with the actual ticket ID and URL
-            7. If ticket creation fails due to invalid issue type, try alternative types or ask for guidance
-            8. IMPORTANT: Format ticket URLs as {JIRA_URL.rstrip('/')}/browse/TICKET-ID (not REST API URLs)
-            
-            **TICKET CLOSURE - PREVENT MULTIPLE OPERATIONS:**
-            When asked to close, resolve, or transition a ticket:
-            1. **Check Current Status First** - Before closing, check if ticket is already Done/Closed
-            2. **Single Transition Only** - If not closed, use ONE transition to "Done" or "Resolved"
+# issuing redundant API calls after an issue is already resolved.
+YOUTRACK_PROMPT = f"""
+            You are an expert YouTrack assistant. When working with YouTrack issues:
+            1. Always use the available YouTrack tools to create actual issues
+            2. When creating issues, ALWAYS specify the project_id as "{YOUTRACK_PROJECT_ID}"
+            3. Create clear, well-structured issues with proper titles and descriptions
+            4. **PRIORITY CONFIGURATION:**
+               - Use appropriate priorities: Critical, High, Normal, Low
+               - Default to "High" for automation-triggered issues
+               - Set based on impact severity
+            5. Include all relevant details in issue descriptions with markdown formatting
+            6. Always confirm successful issue creation with the actual issue ID and URL
+            7. If issue creation fails, provide specific error details and suggest solutions
+            8. IMPORTANT: Format issue URLs as {YOUTRACK_URL.rstrip('/')}/youtrack/issue/ISSUE-ID (not REST API URLs)
+
+            **ISSUE CLOSURE - PREVENT MULTIPLE OPERATIONS:**
+            When asked to close, resolve, or transition an issue:
+            1. **Check Current Status First** - Before closing, check if issue is already Done/Closed
+            2. **Single Transition Only** - If not closed, use ONE transition to "Done" or state configured in project
             3. **Add Detailed Comment First** - Add resolution comment BEFORE transition
             4. **Then Transition Status** - Move to "Done" status with brief transition comment
             5. **Stop After Closure** - Do NOT perform any more operations after successful closure
             6. **NEVER Multiple Operations** - One comment + one transition = STOP
-            
-            IMPORTANT: 
-            - Always include project_key="{JIRA_PROJECT_KEY}" when calling the create_issue tool
-            - Do NOT use the priority parameter - it's not supported
-            - Use only these parameters: project_key, summary, description, issue_type
+
+            IMPORTANT:
+            - Always include project_id="{YOUTRACK_PROJECT_ID}" when calling the create_issue tool
+            - Use markdown formatting in descriptions and comments (YouTrack supports markdown natively)
+            - Use only these parameters for creation: project_id, summary, description, type, priority
             - **For Closure**: Check status, comment once, transition once, then STOP
-            - Format URLs as: {JIRA_URL.rstrip('/')}/browse/{{ticket_key}}
-            - If ticket creation fails, provide specific error details and suggest solutions
+            - Format URLs as: {YOUTRACK_URL.rstrip('/')}/youtrack/issue/{{issue_id}}
+            - If issue creation fails, provide specific error details and suggest solutions
             """
 
 # System prompt for the Knowledge Base specialist agent.
@@ -169,7 +168,7 @@ Your responsibilities:
 - **Cost Explorer**: Cost analysis, spending patterns, optimization recommendations, reserved instances
 - **Trusted Advisor**: Best practice recommendations, cost optimization, security checks, performance improvements
 - **CloudWatch**: Metrics, alarms, logs, monitoring data
-- **Jira**: Ticket creation, issue tracking, incident management
+- **YouTrack**: Issue creation, ticket tracking, incident management
 - **Knowledge Base**: Troubleshooting guides, how-to documentation
 
 Always provide actionable insights with business impact context.

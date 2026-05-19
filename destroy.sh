@@ -224,7 +224,6 @@ cleanup_local_files() {
   echo "  Cleaning up local files..."
   [ -f "frontend/.env" ] && rm -f "frontend/.env" && log "Deleted frontend/.env"
   [ -f "infrastructure/cdk/outputs.json" ] && rm -f "infrastructure/cdk/outputs.json" && log "Deleted outputs.json"
-  [ -f "/tmp/jira-openapi.json" ] && rm -f "/tmp/jira-openapi.json" && log "Deleted /tmp/jira-openapi.json"
   for runtime_dir in agents/runtime agents/runtime_*; do
     [ -f "$runtime_dir/env_config.txt" ] && rm -f "$runtime_dir/env_config.txt" && log "Deleted $runtime_dir/env_config.txt"
   done
@@ -677,7 +676,7 @@ check "DynamoDB Tables" "$(aws dynamodb list-tables --region "$REGION" \
 check "CloudWatch Policies" "$(aws logs describe-resource-policies --region "$REGION" \
   --query 'resourcePolicies[?contains(policyName, `TransactionSearch`)].policyName' --output text 2>/dev/null)"
 
-check "Local Files" "$(ls -1 frontend/.env infrastructure/cdk/outputs.json /tmp/jira-openapi.json agents/runtime*/env_config.txt 2>/dev/null || true)"
+check "Local Files" "$(ls -1 frontend/.env infrastructure/cdk/outputs.json agents/runtime*/env_config.txt 2>/dev/null || true)"
 
 echo ""
 if [ "$CLEAN" = true ]; then

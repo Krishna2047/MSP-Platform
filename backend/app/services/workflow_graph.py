@@ -22,11 +22,11 @@ Remediation Pattern (from FE-BE-decoupling):
   Phase 4: Approved steps are executed one-by-one via Gateway HTTP → aws-api-mcp MCP target.
 
 Workflow Steps (sequential, each requires prior human approval in step-by-step mode):
-  1. approve_workflow       — create Jira ticket
+  1. approve_workflow       — create YouTrack issue
   2. approve_kb_search      — search Bedrock Knowledge Base
   3. approve_remediation    — generate + guard-validate + execute CLI plan
   4. approve_verification   — poll CloudWatch alarm state with retry loop
-  5. close_jira_ticket      — update and close the Jira ticket
+  5. close_youtrack_issue   — update and close the YouTrack issue
 
 See architecture diagram for full flow:
   Users → CloudFront → API GW → ALB → ECS → AgentCore Runtime
@@ -40,7 +40,7 @@ import json
 import asyncio
 import boto3
 from app.core.agentcore_client import AgentCoreClient, get_agentcore_client
-from app.core.config_loader import JIRA_PROJECT_KEY, AWS_REGION, GUARD_MODE, VERIFICATION_MAX_RETRIES, VERIFICATION_RETRY_DELAY_SECONDS
+from app.core.config_loader import YOUTRACK_PROJECT_ID, AWS_REGION, GUARD_MODE, VERIFICATION_MAX_RETRIES, VERIFICATION_RETRY_DELAY_SECONDS
 from app.services.kb_retriever import BedrockKBRetriever
 from app.services.resource_id_resolver import ResourceIDResolver
 from app.services.guard_policies import validate_steps
@@ -57,19 +57,19 @@ AWS_API_MCP_ARN = os.getenv("AWS_API_MCP_ARN", "")
 GATEWAY_URL = os.getenv("GATEWAY_URL", "")
 
 
-class CloudWatchJiraKBRemediationGraph:
+class CloudWatchYouTrackKBRemediationGraph:
     """
     Workflow Orchestrator - Invokes AgentCore Runtime for agent execution
-    
+
     Architecture:
     - This class does NOT run agents in-process
     - Agents run in AgentCore Runtime (serverless)
     - This class invokes Runtime via boto3.invoke_agent_runtime()
     - All state stored in DynamoDB (no in-memory state between steps)
-    
+
     Workflow Steps:
     1. CloudWatch analysis → AgentCore Runtime
-    2. Jira ticket creation → AgentCore Runtime  
+    2. YouTrack ticket creation → AgentCore Runtime
     3. Knowledge base search → Direct Bedrock KB retrieval
     4. Remediation execution → KB-driven with guard validation
     5. Ticket closure → AgentCore Runtime
@@ -426,16 +426,15 @@ class CloudWatchJiraKBRemediationGraph:
         session_id: str = None
     ) -> Dict[str, Any]:
         """
-        Step 1: Create a Jira ticket for the detected alarm via AgentCore Runtime.
+        Step 1: Create a YouTrack issue for the detected alarm via AgentCore Runtime.
 
-        Builds a structured ticket description from the CloudWatch response text and
+        Builds a structured issue description from the CloudWatch response text and
         invokes the Supervisor Runtime with an imperative prompt that forces it to
-        call manage_jira immediately (without asking for clarification).  The prompt
+        call manage_youtrack immediately (without asking for clarification). The prompt
         uses command-style language ("EXECUTE THIS COMMAND IMMEDIATELY") because
-        conversational phrasing causes the Supervisor to ask for the project key.
+        conversational phrasing causes the Supervisor to ask for project details.
 
-        After creation, REST API issue URLs (/rest/api/3/issue/N) are rewritten to
-        the human-friendly browse URL (/browse/PROJ-123) for display in the frontend.
+        After creation, issue URLs are extracted from the response for display in the frontend.
 
         Args:
             workflow_id: UUID of the current workflow (used for session scoping).
@@ -452,23 +451,23 @@ class CloudWatchJiraKBRemediationGraph:
         if not SUPERVISOR_RUNTIME_ARN:
             return {
                 "success": False,
-                "response": "Jira ticket creation requires AgentCore Runtime - SUPERVISOR_RUNTIME_ARN not configured",
+                "response": "YouTrack issue creation requires AgentCore Runtime - SUPERVISOR_RUNTIME_ARN not configured",
                 "agent_type": "error"
             }
 
         try:
-            logger.info(f"Step 1: Creating Jira ticket for workflow {workflow_id}")
-            
+            logger.info(f"Step 1: Creating YouTrack issue for workflow {workflow_id}")
+
             # Use singleton client (avoids recreating boto3 clients per step)
             agentcore = get_agentcore_client(region=AWS_REGION)
-            
+
             # Extract alarm name from CloudWatch response
             alarm_name = self._extract_alarm_name(cloudwatch_response or query)
-            
-            # Build ticket description
+
+            # Build issue description
             if alarm_name:
                 summary = f"CloudWatch Alarm: {alarm_name}"
-                description = f"""Automated ticket from CloudWatch alarm detection.
+                description = f"""Automated issue from CloudWatch alarm detection.
 
 **Alarm:** {alarm_name}
 
@@ -485,7 +484,7 @@ class CloudWatchJiraKBRemediationGraph:
             else:
                 # Fallback if alarm name not extracted
                 summary = "CloudWatch Alarm Investigation"
-                description = f"""Automated ticket from CloudWatch alarm detection.
+                description = f"""Automated issue from CloudWatch alarm detection.
 
 **Original Query:** {query}
 
@@ -496,69 +495,51 @@ class CloudWatchJiraKBRemediationGraph:
 1. Review CloudWatch alarms
 2. Check KB search results (Step 2)
 3. Execute remediation (Step 3)"""
-            
-            # Build prompt that routes to Jira agent via Supervisor
+
+            # Build prompt that routes to YouTrack agent via Supervisor
             # CRITICAL: Must explicitly command tool usage for Supervisor to route correctly
             # CRITICAL: Use imperative command format to prevent conversational response
             prompt = f"""EXECUTE THIS COMMAND IMMEDIATELY:
 
-Call the manage_jira tool with these EXACT parameters:
-- project_key: "{JIRA_PROJECT_KEY}"
+Call the manage_youtrack tool with these EXACT parameters:
+- project_id: "{YOUTRACK_PROJECT_ID}"
 - summary: "{summary}"
 - description: "{description}"
 - issue_type: "Task"
-- labels: ["cloudwatch", "alarm", "automated"]
+- priority: "High"
 
-DO NOT ask for clarification. DO NOT ask for the project key. The project key is "{JIRA_PROJECT_KEY}".
+DO NOT ask for clarification. DO NOT ask for the project ID. The project ID is "{YOUTRACK_PROJECT_ID}".
 
-Execute the tool call NOW and return the ticket key and URL."""
-            
-            # Invoke Supervisor Runtime (will delegate to Jira A2A agent)
-            # Pass project_key explicitly in payload for Supervisor to use
+Execute the tool call NOW and return the issue ID and URL."""
+
+            # Invoke Supervisor Runtime (will delegate to YouTrack A2A agent)
+            # Pass project_id explicitly in payload for Supervisor to use
             result = await agentcore.invoke_runtime(
                 runtime_arn=SUPERVISOR_RUNTIME_ARN,
                 payload={
                     "prompt": prompt,
                     "account_name": account_name,
-                    "session_id": session_id or f"workflow-{workflow_id}-jira",
-                    "jira_project_key": JIRA_PROJECT_KEY  # Explicit parameter for Supervisor
+                    "session_id": session_id or f"workflow-{workflow_id}-youtrack",
+                    "youtrack_project_id": YOUTRACK_PROJECT_ID  # Explicit parameter for Supervisor
                 }
             )
-            
+
             response = result.get("response", "")
-            agent_type = result.get("agent_type", "jira")
-            
-            # Post-process Jira URLs: Convert REST API format to browse format
-            # Pattern: https://domain.atlassian.net/rest/api/3/issue/12345
-            # Target:  https://domain.atlassian.net/browse/PROJ-123
-            jira_domain = os.getenv("JIRA_DOMAIN", "").rstrip("/")
-            if jira_domain and "/rest/api/" in response:
-                # Try to extract ticket key from response (e.g., "MD-123")
-                ticket_key_match = re.search(r'\b([A-Z]+-\d+)\b', response)
-                if ticket_key_match:
-                    ticket_key = ticket_key_match.group(1)
-                    browse_url = f"{jira_domain}/browse/{ticket_key}"
-                    # Replace any REST API URLs with browse URL
-                    response = re.sub(
-                        r'https?://[^/]+/rest/api/\d+/issue/\d+',
-                        browse_url,
-                        response
-                    )
-                    logger.info(f"Converted Jira URL to browse format: {browse_url}")
-            
-            logger.info("Step 1 complete: Jira ticket created")
-            
+            agent_type = result.get("agent_type", "youtrack")
+
+            logger.info(f"Step 1 complete: YouTrack issue created")
+
             return {
                 "success": True,
                 "response": response,
                 "agent_type": agent_type
             }
-            
+
         except Exception as e:
             logger.error(f"Step 1 failed: {e}")
             return {
                 "success": False,
-                "response": f"Jira ticket creation failed: {str(e)}",
+                "response": f"YouTrack issue creation failed: {str(e)}",
                 "agent_type": "error"
             }
     
@@ -594,7 +575,7 @@ Execute the tool call NOW and return the ticket key and URL."""
             workflow_id: UUID of the current workflow.
             query: CloudWatch agent response text (NOT the raw user query).
             account_name: Customer AWS account name.
-            step_results: Accumulated results (contains jira result from Step 1).
+            step_results: Accumulated results (contains youtrack result from Step 1).
             session_id: AgentCore Memory session ID.
 
         Returns:
@@ -1122,7 +1103,7 @@ Keep reasoning brief."""
                 "agent_type": "error"
             }
     
-    async def close_jira_ticket(
+    async def close_youtrack_issue(
         self,
         workflow_id: str,
         query: str,
@@ -1131,21 +1112,18 @@ Keep reasoning brief."""
         session_id: str = None
     ) -> Dict[str, Any]:
         """
-        Step 5: Close the Jira ticket created in Step 1 with a remediation summary.
+        Step 5: Close the YouTrack issue created in Step 1 with a remediation summary.
 
-        The closure prompt uses a structured 6-step instruction format because the Jira
-        Supervisor agent must: (1) extract the ticket key, (2) add an ADF-formatted
-        comment, (3) discover available transitions, (4) find the correct "Done/Resolved"
-        transition ID (which varies per project), (5) execute the transition, and
-        (6) confirm.  Jira Cloud API v3 requires ADF (Atlassian Document Format) for
-        comment bodies — plain text is rejected with a 400 error.
+        The closure prompt instructs the YouTrack agent to: (1) extract the issue ID,
+        (2) add a markdown comment with remediation details, (3) transition the issue
+        to a closed state. YouTrack supports markdown in comments natively.
 
         Args:
             workflow_id: UUID of the current workflow.
             query: Original user query (used as fallback context).
             account_name: Customer AWS account name.
             step_results: Must contain:
-              - step_results["jira"]["response"] — ticket creation response with ticket key
+              - step_results["youtrack"]["response"] — issue creation response with issue ID
               - step_results["remediation"]["execution_log"] — list of executed steps
             session_id: AgentCore Memory session ID.
 
@@ -1155,83 +1133,65 @@ Keep reasoning brief."""
         if not SUPERVISOR_RUNTIME_ARN:
             return {
                 "success": False,
-                "response": "Ticket closure requires AgentCore Runtime - SUPERVISOR_RUNTIME_ARN not configured",
+                "response": "Issue closure requires AgentCore Runtime - SUPERVISOR_RUNTIME_ARN not configured",
                 "agent_type": "error"
             }
 
         try:
-            logger.info(f"Step 4: Closing Jira ticket for workflow {workflow_id}")
-            
+            logger.info(f"Step 5: Closing YouTrack issue for workflow {workflow_id}")
+
             agentcore = get_agentcore_client(region=AWS_REGION)
-            
-            # Get Jira ticket info from step 1
-            jira_response = step_results.get("jira", {}).get("response", "")
-            
+
+            # Get YouTrack issue info from step 1
+            youtrack_response = step_results.get("youtrack", {}).get("response", "")
+
             # Get remediation execution log from step 3
             remediation_data = step_results.get("remediation", {})
             execution_log = remediation_data.get("execution_log", [])
-            
-            if not jira_response:
+
+            if not youtrack_response:
                 return {
                     "success": False,
-                    "response": "No Jira ticket found to close - Step 1 may have failed",
+                    "response": "No YouTrack issue found to close - Step 1 may have failed",
                     "agent_type": "error"
                 }
-            
+
             # Format execution summary
             if execution_log:
                 steps_summary = "\n".join([
-                    f"{i+1}. `{log['step']['cli_command']}` -- {log['status'].upper()}"
+                    f"{i+1}. `{log['step']['cli_command']}` — {log['status'].upper()}"
                     for i, log in enumerate(execution_log)
                 ])
             else:
                 steps_summary = "No steps executed"
-            
+
             success = remediation_data.get("success", False)
             status_text = "RESOLVED" if success else "ATTEMPTED"
-            
-            # Build ADF-formatted comment body (Jira API v3 requirement)
-            comment_text = f"AUTOMATED REMEDIATION {status_text}. Steps Executed: {steps_summary}"
-            comment_body_json = json.dumps({
-                "body": {
-                    "type": "doc",
-                    "version": 1,
-                    "content": [{
-                        "type": "paragraph",
-                        "content": [{"type": "text", "text": comment_text}]
-                    }]
-                }
-            })
-            
-            # Build prompt to close the ticket with explicit ADF format and transition discovery
-            prompt = f"""Use the manage_jira tool to close the Jira ticket. Follow these steps EXACTLY:
 
-Ticket creation response:
-{jira_response[:300]}
+            # Build markdown comment
+            comment_text = f"**AUTOMATED REMEDIATION {status_text}**\n\nExecution Summary:\n{steps_summary}"
 
-**Step 1: Extract ticket key**
-Find the ticket key (e.g., MD-123) from the creation response above.
+            # Build prompt to close the issue
+            prompt = f"""Use the manage_youtrack tool to close the YouTrack issue. Follow these steps EXACTLY:
 
-**Step 2: Add comment with ADF format**
-Call addComment with issueIdOrKey=<ticket_key> and this EXACT body:
-{comment_body_json}
+Issue creation response:
+{youtrack_response[:300]}
 
-**Step 3: Get available transitions**
-Call getTransitions with issueIdOrKey=<ticket_key> to get the list of available transitions.
+**Step 1: Extract issue ID**
+Find the issue ID (e.g., MSP-123) from the creation response above.
 
-**Step 4: Find Done/Resolved transition ID**
-From the transitions response, find the transition with name "Done" or "Resolved" or "Closed".
-Extract its "id" field (e.g., "31", "41", "51").
+**Step 2: Add comment with remediation details**
+Call addComment with issueId=<issue_id> and text:
+{comment_text}
 
-**Step 5: Execute transition**
-Call transitionIssue with issueIdOrKey=<ticket_key> and body:
-{{"transition": {{"id": "<transition_id_from_step_4>"}}}}
+**Step 3: Transition to closed state**
+Call transitionIssue with issueId=<issue_id> and state="Done" or "Closed" (whichever is valid for your workflow).
 
-**Step 6: Confirm**
-Return the ticket key and confirmation that it was closed.
+**Step 4: Confirm**
+Return the issue ID and confirmation that it was closed.
 
 Execute ALL steps in sequence. Do not skip any step."""
-            
+
             result = await agentcore.invoke_runtime(
                 runtime_arn=SUPERVISOR_RUNTIME_ARN,
                 payload={
@@ -1240,23 +1200,23 @@ Execute ALL steps in sequence. Do not skip any step."""
                     "session_id": session_id or f"workflow-{workflow_id}-closure"
                 }
             )
-            
+
             response = result.get("response", "")
-            agent_type = result.get("agent_type", "jira")
-            
-            logger.info("Step 4 complete: Jira ticket closed")
-            
+            agent_type = result.get("agent_type", "youtrack")
+
+            logger.info("Step 5 complete: YouTrack issue closed")
+
             return {
                 "success": True,
                 "response": response,
                 "agent_type": agent_type
             }
-            
+
         except Exception as e:
-            logger.error(f"Step 4 failed: {e}")
+            logger.error(f"Step 5 failed: {e}")
             return {
                 "success": False,
-                "response": f"Ticket closure failed: {str(e)}",
+                "response": f"Issue closure failed: {str(e)}",
                 "agent_type": "error"
             }
     
@@ -1386,8 +1346,8 @@ Execute ALL steps in sequence. Do not skip any step."""
         """
         Execute all 5 workflow steps end-to-end without per-step human approval.
 
-        Steps 1 (Jira) and 2 (KB search) run concurrently via asyncio.gather() because
-        the KB search does not depend on the Jira result.  This saves 15-30 s compared
+        Steps 1 (YouTrack) and 2 (KB search) run concurrently via asyncio.gather() because
+        the KB search does not depend on the YouTrack result.  This saves 15-30 s compared
         to sequential execution.  Exceptions from either parallel task are caught as
         values (return_exceptions=True) and converted to error result dicts so a failure
         in one step does not prevent the other from completing.
@@ -1398,7 +1358,7 @@ Execute ALL steps in sequence. Do not skip any step."""
 
         Args:
             workflow_id: UUID of the current workflow.
-            query: Original user query (used for Jira description and ticket closure).
+            query: Original user query (used for YouTrack description and ticket closure).
             cloudwatch_response: CloudWatch agent response (used for alarm extraction
                                  in KB search, remediation, and verification steps).
             account_name: Customer AWS account name.
@@ -1436,44 +1396,44 @@ Execute ALL steps in sequence. Do not skip any step."""
             step_results = {}
             
             # Steps 1 + 2 run in PARALLEL via asyncio.gather().
-            # KB search is independent of Jira — no data flows from Step 1 to Step 2.
+            # KB search is independent of YouTrack — no data flows from Step 1 to Step 2.
             # asyncio.gather(return_exceptions=True) prevents one failure from cancelling
             # the other task; each result is checked individually below.
             update_progress({
-                "step": "jira",
+                "step": "youtrack",
                 "status": "executing",
-                "message": "Creating Jira ticket + searching KB simultaneously...",
+                "message": "Creating YouTrack ticket + searching KB simultaneously...",
                 "step_num": 1
             })
             results["steps"].append({
                 "step": "kb",
                 "status": "executing",
-                "message": "Searching Bedrock Knowledge Base (parallel with Jira)...",
+                "message": "Searching Bedrock Knowledge Base (parallel with YouTrack)...",
                 "step_num": 2
             })
             if progress_callback:
                 progress_callback(results)
             
-            # Run Jira and KB search concurrently
-            jira_result, kb_result = await asyncio.gather(
+            # Run YouTrack and KB search concurrently
+            youtrack_result, kb_result = await asyncio.gather(
                 self.approve_workflow(workflow_id, query, account_name, {}, cloudwatch_response=cloudwatch_response, session_id=session_id),
                 self.approve_kb_search(workflow_id, cloudwatch_response, account_name, {}, session_id=session_id),
                 return_exceptions=True
             )
             
             # Handle exceptions from gather (return_exceptions=True returns them as values)
-            if isinstance(jira_result, Exception):
-                logger.error(f"Jira step failed in parallel: {jira_result}")
-                jira_result = {"success": False, "response": f"Jira failed: {str(jira_result)}", "agent_type": "error"}
+            if isinstance(youtrack_result, Exception):
+                logger.error(f"YouTrack step failed in parallel: {youtrack_result}")
+                youtrack_result = {"success": False, "response": f"YouTrack failed: {str(youtrack_result)}", "agent_type": "error"}
             if isinstance(kb_result, Exception):
                 logger.error(f"KB step failed in parallel: {kb_result}")
                 kb_result = {"success": False, "response": f"KB search failed: {str(kb_result)}", "agent_type": "error", "kb_results": []}
             
-            step_results["jira"] = jira_result
+            step_results["youtrack"] = youtrack_result
             step_results["kb_search"] = kb_result
             
             # Update progress for both completed steps
-            results["steps"][-2].update({"status": "completed", "result": jira_result.get("response", "")})
+            results["steps"][-2].update({"status": "completed", "result": youtrack_result.get("response", "")})
             results["steps"][-1].update({"status": "completed", "result": kb_result.get("response", "")})
             if progress_callback:
                 progress_callback(results)
@@ -1521,11 +1481,11 @@ Execute ALL steps in sequence. Do not skip any step."""
             update_progress({
                 "step": "closure",
                 "status": "executing",
-                "message": "Closing Jira ticket...",
+                "message": "Closing YouTrack issue...",
                 "step_num": 5
             })
-            
-            closure_result = await self.close_jira_ticket(workflow_id, query, account_name, step_results, session_id=session_id)
+
+            closure_result = await self.close_youtrack_issue(workflow_id, query, account_name, step_results, session_id=session_id)
             step_results["closure"] = closure_result
             
             results["steps"][-1].update({

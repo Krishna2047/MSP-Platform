@@ -30,11 +30,10 @@ class Settings(BaseSettings):
     AWS_PROFILE: Optional[str] = None
     BEDROCK_KNOWLEDGE_BASE_ID: Optional[str] = ""
     
-    # Jira Configuration
-    JIRA_URL: Optional[str] = ""
-    JIRA_EMAIL: Optional[str] = ""
-    JIRA_API_TOKEN: Optional[str] = ""
-    JIRA_PROJECT_KEY: Optional[str] = ""
+    # YouTrack Configuration
+    YOUTRACK_URL: Optional[str] = ""
+    YOUTRACK_TOKEN: Optional[str] = ""
+    YOUTRACK_PROJECT_ID: Optional[str] = "MSP"
     UNRESOLVED_TICKET_EMAIL: Optional[str] = ""
     
     # Demo/Test Configuration
@@ -53,7 +52,7 @@ class Settings(BaseSettings):
     SECURITY_A2A_ARN: Optional[str] = ""
     COST_A2A_ARN: Optional[str] = ""
     ADVISOR_A2A_ARN: Optional[str] = ""
-    JIRA_A2A_ARN: Optional[str] = ""
+    YOUTRACK_A2A_ARN: Optional[str] = ""
     KNOWLEDGE_A2A_ARN: Optional[str] = ""
     
     class Config:

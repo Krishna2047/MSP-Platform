@@ -262,23 +262,15 @@ class BackendStack(Stack):
                     
                     # Agent Prompts (for Runtime agents) - multi-line strings from config_loader.py
                     "CLOUDWATCH_PROMPT": os.getenv('CLOUDWATCH_PROMPT', 'You are an expert AWS CloudWatch assistant.'),
-                    "JIRA_PROMPT": os.getenv('JIRA_PROMPT', 'You are an expert Jira assistant.'),
                     "KNOWLEDGEBASE_PROMPT": os.getenv('KNOWLEDGEBASE_PROMPT', 'You are a fast API Gateway troubleshooting specialist.'),
-                    
-                    # Jira Configuration (for Runtime agents)
-                    "JIRA_URL": os.getenv('JIRA_DOMAIN', ''),
-                    "JIRA_DOMAIN": os.getenv('JIRA_DOMAIN', ''),
-                    "JIRA_EMAIL": os.getenv('JIRA_EMAIL', ''),
-                    "JIRA_API_TOKEN": os.getenv('JIRA_API_TOKEN', ''),
-                    "JIRA_PROJECT_KEY": os.getenv('JIRA_PROJECT_KEY', ''),
-                    
+
                     # A2A Specialist Runtime ARNs for direct routing (bypasses Supervisor LLM hop)
                     # Populated by deploy.sh Step 9 via agentcore_resources dict
                     "CLOUDWATCH_A2A_ARN": agentcore_resources.get('cloudwatch_a2a_arn', ''),
                     "SECURITY_A2A_ARN": agentcore_resources.get('security_a2a_arn', ''),
                     "COST_A2A_ARN": agentcore_resources.get('cost_a2a_arn', ''),
                     "ADVISOR_A2A_ARN": agentcore_resources.get('advisor_a2a_arn', ''),
-                    "JIRA_A2A_ARN": agentcore_resources.get('jira_a2a_arn', ''),
+                    "YOUTRACK_A2A_ARN": agentcore_resources.get('youtrack_a2a_arn', ''),
                     "KNOWLEDGE_A2A_ARN": agentcore_resources.get('knowledge_a2a_arn', ''),
                 },
                 logging=ecs.LogDrivers.aws_logs(

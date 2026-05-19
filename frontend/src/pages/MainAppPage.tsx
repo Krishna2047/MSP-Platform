@@ -58,7 +58,7 @@ const AGENT_KEYWORDS: Record<string, string[]> = {
   cloudwatch:  ['alarm', 'cloudwatch', 'metric', 'log', 'monitor', 'performance', 'cpu', 'memory'],
   security:    ['security', 'finding', 'compliance', 'vulnerability', 'securityhub'],
   advisor:     ['advisor', 'best practice', 'recommendation', 'trusted', 'optimize'],
-  jira:        ['jira', 'ticket', 'issue', 'incident'],
+  youtrack:    ['youtrack', 'ticket', 'issue', 'incident', 'task', 'bug'],
   knowledge:   ['troubleshoot', 'how to', 'guide', 'kb', 'fix', 'resolve'],
 };
 

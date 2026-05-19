@@ -260,13 +260,13 @@ export function ApprovalCards({ onApprovalProcessed }: ApprovalCardProps) {
       case 'full_auto':
         return {
           header: 'Full Automation',
-          description: approval?.disclaimer || 'This will automatically execute all remediation steps: Jira ticket creation, knowledge base search, remediation, and ticket closure.',
+          description: approval?.disclaimer || 'This will automatically execute all remediation steps: YouTrack ticket creation, knowledge base search, remediation, and ticket closure.',
           approveText: 'Start Automation',
           rejectText: 'Cancel',
           alertType: 'warning' as const,
           isFullAuto: true
         };
-      case 'jira':
+      case 'youtrack':
         return {
           header: 'Alarm detection',
           description: '2 alarm(s) detected and require attention.',
@@ -277,7 +277,7 @@ export function ApprovalCards({ onApprovalProcessed }: ApprovalCardProps) {
       case 'kb_search':
         return {
           header: 'Knowledge base search',
-          description: 'Jira ticket created. Search knowledge base for troubleshooting steps?',
+          description: 'YouTrack ticket created. Search knowledge base for troubleshooting steps?',
           approveText: 'Search KB',
           rejectText: 'Skip KB',
           alertType: 'info' as const
@@ -301,7 +301,7 @@ export function ApprovalCards({ onApprovalProcessed }: ApprovalCardProps) {
       case 'closure':
         return {
           header: 'Ticket closure',
-          description: 'Verification complete. Close the Jira ticket?',
+          description: 'Verification complete. Close the YouTrack ticket?',
           approveText: 'Close ticket',
           rejectText: 'Keep open',
           alertType: 'info' as const

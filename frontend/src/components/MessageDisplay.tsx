@@ -53,7 +53,7 @@ const AGENT_DISPLAY: Record<string, {
   security:    { label: 'Security Hub',   color: 'red' },
   cost:        { label: 'Cost Explorer',  color: 'green' },
   advisor:     { label: 'Trusted Advisor', color: 'green' },
-  jira:        { label: 'Jira',           color: 'red' },
+  youtrack:    { label: 'YouTrack',       color: 'red' },
   knowledge:   { label: 'Knowledge',      color: 'blue' },
   supervisor:  { label: 'Supervisor',     color: 'grey' },
   error:       { label: 'Error',          color: 'red' },

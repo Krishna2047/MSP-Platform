@@ -21,6 +21,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import SpaceBetween from '@cloudscape-design/components/space-between';
 import Container from '@cloudscape-design/components/container';
 import Header from '@cloudscape-design/components/header';
@@ -29,6 +30,8 @@ import Alert from '@cloudscape-design/components/alert';
 import Box from '@cloudscape-design/components/box';
 import Select, { SelectProps } from '@cloudscape-design/components/select';
 import StatusIndicator from '@cloudscape-design/components/status-indicator';
+import SideNavigation from '@cloudscape-design/components/side-navigation';
+import Link from '@cloudscape-design/components/link';
 import { useAuth } from '../hooks/useAuth';
 import { useAccountStore } from '../store/accountStore';
 import { useChatStore } from '../store/chatStore';
@@ -42,6 +45,8 @@ import { apiClient } from '../services/api/apiClient';
 import type { Account } from '../types';
 
 export function NavigationPanel() {
+  const navigate = useNavigate();
+  const location = useLocation();
   const { signOut, user } = useAuth();
   const { selectedAccount, setSelectedAccount } = useAccountStore();
   const { setInputValue, clearMessages } = useChatStore();
@@ -175,8 +180,38 @@ export function NavigationPanel() {
   // Get customer accounts count for delete button
   const customerAccounts = (accounts ?? []).filter(acc => acc.type === 'customer');
 
+  const navigationItems = [
+    { text: '📊 Dashboard', href: '/dashboard' },
+    { text: '💰 Costs', href: '/costs' },
+    { text: '💬 Chat', href: '/chat' },
+    { text: '📄 Reports', href: '/reports' },
+    { text: '⚠️ Alerts', href: '/alerts' },
+    { text: '⚙️ Admin', href: '/admin' },
+  ];
+
   return (
     <SpaceBetween size="l">
+      {/* Navigation Links */}
+      <Container header={<Header variant="h3">Navigation</Header>}>
+        <SpaceBetween size="xs">
+          {navigationItems.map((item) => (
+            <div
+              key={item.href}
+              onClick={() => navigate(item.href)}
+              style={{
+                fontWeight: location.pathname === item.href ? 'bold' : 'normal',
+                color: location.pathname === item.href ? '#0073bb' : '#0073bb',
+                cursor: 'pointer',
+                padding: '8px 0',
+                userSelect: 'none',
+              }}
+            >
+              {item.text}
+            </div>
+          ))}
+        </SpaceBetween>
+      </Container>
+
       {/* Account Section */}
       <Container>
         <SpaceBetween size="m">

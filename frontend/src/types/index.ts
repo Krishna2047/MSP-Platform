@@ -29,6 +29,8 @@ export interface AuthTokens {
 export interface Account {
   /** Frontend-only stable key; `"default"` for the MSP account, otherwise matches `account_id`. */
   id: string;
+  value?: string;
+  label?: string;
   name: string;
   /** `"msp"` for the operator's own account; `"customer"` for onboarded managed accounts. */
   type: 'msp' | 'customer';
@@ -60,7 +62,7 @@ export interface Approval {
    * Identifies which step requires approval.
    * `"full_auto"` — single gate to run all steps; remaining types are individual step gates.
    */
-  type: 'full_auto' | 'jira' | 'kb_search' | 'remediation' | 'closure';
+  type: 'full_auto' | 'youtrack' | 'kb_search' | 'remediation' | 'closure';
   /** Warning text shown to the user before they approve (e.g. for full_auto). */
   disclaimer?: string;
   description?: string;
@@ -91,7 +93,10 @@ export interface SSEProgressEvent {
     status?: string;
     text?: string;
     content?: string;
+    chunk?: string;
     result?: ChatResponse;
+    full_response?: string;
+    workflow_id?: string;
     error?: string;
   };
   request_id?: string;
@@ -130,7 +135,7 @@ export interface RoutingDecision {
 export interface ChatMessage {
   id: string;
   content: string;
-  sender: 'user' | 'agent';
+  sender: 'user' | 'agent' | 'assistant';
   /** Specialist agent that produced this response (e.g. `"cloudwatch"`, `"security"`). */
   agentType?: string;
   timestamp: Date;
@@ -154,6 +159,7 @@ export interface ChatMessage {
 export interface ChatRequest {
   message: string;
   /** Target account name; omit to use the MSP's own AWS account context. */
+  account?: string;
   account_name?: string;
   /** When true, the backend runs the Smart Workflows graph instead of a plain chat response. */
   workflow_enabled?: boolean;

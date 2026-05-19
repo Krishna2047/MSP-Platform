@@ -199,7 +199,7 @@ _AGENT_KEYWORDS = {
     'cloudwatch': ['alarm', 'cloudwatch', 'metric', 'log', 'monitor', 'cw', 'performance', 'cpu', 'memory', 'utilization'],
     'security':   ['security', 'finding', 'compliance', 'vulnerability', 'securityhub', 'risk'],
     'advisor':    ['advisor', 'best practice', 'recommendation', 'trusted', 'optimize', 'optimization', 'health check', 'health'],
-    'jira':       ['jira', 'ticket', 'issue', 'incident'],
+    'youtrack':   ['youtrack', 'ticket', 'issue', 'incident', 'task', 'bug'],
     'knowledge':  ['knowledge', 'troubleshoot', 'how to', 'guide', 'kb', 'fix', 'resolve'],
 }
 _COMPREHENSIVE_KEYWORDS = ['health check', 'complete', 'full', 'overview', 'summary', 'all', 'everything', 'environment', 'status']
@@ -345,7 +345,7 @@ def _build_routing_reason(message: str, agent_hint: str) -> str:
         'cloudwatch': ['alarm', 'cloudwatch', 'metric', 'log', 'monitor', 'performance', 'cpu', 'memory'],
         'security':   ['security', 'finding', 'compliance', 'vulnerability', 'securityhub'],
         'advisor':    ['advisor', 'best practice', 'recommendation', 'trusted', 'optimize'],
-        'jira':       ['jira', 'ticket', 'issue', 'incident'],
+        'youtrack':   ['youtrack', 'ticket', 'issue', 'incident', 'task', 'bug'],
         'knowledge':  ['troubleshoot', 'how to', 'guide', 'kb', 'fix', 'resolve'],
     }
     if agent_hint in keyword_map:
@@ -393,7 +393,7 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
         'cost':        'Querying Cost Explorer agent',
         'cloudwatch':  'Querying CloudWatch monitoring agent',
         'security':    'Scanning with Security Hub agent',
-        'jira':        'Managing tickets with Jira agent',
+        'youtrack':    'Managing issues with YouTrack agent',
         'advisor':     'Checking Trusted Advisor recommendations',
         'knowledge':   'Searching knowledge base',
         'supervisor':  'Processing with Supervisor agent',
@@ -401,7 +401,7 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
     tool_name_map = {
         'cost': 'analyze_costs', 'cloudwatch': 'check_cloudwatch',
         'security': 'check_security', 'advisor': 'check_advisor',
-        'jira': 'manage_jira', 'knowledge': 'search_knowledge',
+        'youtrack': 'manage_youtrack', 'knowledge': 'search_knowledge',
         'supervisor': 'supervisor',
     }
 
@@ -783,7 +783,7 @@ async def _process_workflow_automation_async(request_id: str, workflow_id: str, 
     try:
         update_progress(request_id, "routing", "Starting full automation workflow")
         await asyncio.sleep(2)
-        update_progress(request_id, "delegating", "Step 1/4: Creating Jira ticket")
+        update_progress(request_id, "delegating", "Step 1/5: Creating YouTrack ticket")
         await asyncio.sleep(1)
         workflow_service = get_workflow_service()
         result = await workflow_service.execute_full_automation(workflow_id, use_dynamic=True)
@@ -805,10 +805,10 @@ async def _process_workflow_step_async(request_id: str, workflow_id: str, step_t
     from app.services.workflow_service import get_workflow_service
 
     step_messages = {
-        "jira": "Creating Jira ticket",
+        "youtrack": "Creating YouTrack ticket",
         "kb_search": "Searching knowledge base",
         "remediation": "Executing remediation",
-        "closure": "Closing Jira ticket",
+        "closure": "Closing YouTrack ticket",
         "full_auto": "Running full automation",
     }
 
@@ -1365,7 +1365,7 @@ async def approve_workflow_step(workflow_id: str, step_type: str, current_user: 
     Auth: Bearer JWT (Cognito).
     Path params:
       workflow_id — UUID of the workflow.
-      step_type   — one of: jira | kb_search | remediation | verification | closure | full_auto
+      step_type   — one of: youtrack | kb_search | remediation | verification | closure | full_auto
     Response: {success, request_id, status: "processing"}
 
     Follows the same async fire-and-poll pattern as /chat: work runs in a background
@@ -1431,7 +1431,7 @@ async def execute_full_automation(workflow_id: str, current_user: Dict = Depends
     Auth: Bearer JWT (Cognito).
     Response: {success, request_id, status: "processing"}
 
-    Runs all 5 steps (Jira + KB in parallel, then Remediation → Verification → Closure)
+    Runs all 5 steps (YouTrack + KB in parallel, then Remediation → Verification → Closure)
     in a background Task.  Clients poll GET /chat/{request_id} for completion.
     """
     try:
@@ -1460,3 +1460,106 @@ async def get_automation_progress(workflow_id: str, current_user: Dict = Depends
         return await workflow_service.get_automation_progress(workflow_id)
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Progress check failed")
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Cost Management Endpoints
+# ────────────────────────────────────────────────────────────────────────────
+
+@router.get("/costs/summary")
+async def get_cost_summary(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    """
+    GET /costs/summary — comprehensive cost overview for dashboard.
+
+    Auth: Bearer JWT (Cognito).
+    Query params:
+      start_date: Start date (YYYY-MM-DD) - defaults to 30 days ago
+      end_date: End date (YYYY-MM-DD) - defaults to today
+    Response: {
+      summary: {total_cost, average_monthly, month_over_month_change, trend},
+      monthly_costs: {monthly_data, total, average, trend},
+      costs_by_service: {services, total},
+      costs_by_account: {accounts, total}
+    }
+    """
+    try:
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        cost_service = get_cost_explorer_service(region=settings.AWS_REGION)
+        result = await cost_service.get_cost_summary(start_date, end_date)
+        return {"success": True, "data": result}
+    except Exception as e:
+        logger.error(f"Failed to get cost summary: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Cost summary failed")
+
+
+@router.get("/costs/monthly")
+async def get_monthly_costs(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    """
+    GET /costs/monthly — monthly cost trend data.
+
+    Auth: Bearer JWT (Cognito).
+    Response: {monthly_data, total, average, trend}
+    """
+    try:
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        cost_service = get_cost_explorer_service(region=settings.AWS_REGION)
+        result = await cost_service.get_monthly_costs(start_date, end_date)
+        return {"success": True, "data": result}
+    except Exception as e:
+        logger.error(f"Failed to get monthly costs: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Monthly costs failed")
+
+
+@router.get("/costs/by-service")
+async def get_costs_by_service(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    limit: int = Query(10, ge=1, le=50),
+    current_user: Dict = Depends(get_current_user),
+):
+    """
+    GET /costs/by-service — costs grouped by AWS service.
+
+    Auth: Bearer JWT (Cognito).
+    Query params:
+      limit: Number of top services to return (1-50, default 10)
+    Response: {services, total}
+    """
+    try:
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        cost_service = get_cost_explorer_service(region=settings.AWS_REGION)
+        result = await cost_service.get_costs_by_service(start_date, end_date, limit)
+        return {"success": True, "data": result}
+    except Exception as e:
+        logger.error(f"Failed to get costs by service: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Costs by service failed")
+
+
+@router.get("/costs/by-account")
+async def get_costs_by_account(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    """
+    GET /costs/by-account — costs grouped by linked AWS account.
+
+    Auth: Bearer JWT (Cognito).
+    Response: {accounts, total}
+    """
+    try:
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        cost_service = get_cost_explorer_service(region=settings.AWS_REGION)
+        result = await cost_service.get_costs_by_account(start_date, end_date)
+        return {"success": True, "data": result}
+    except Exception as e:
+        logger.error(f"Failed to get costs by account: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Costs by account failed")

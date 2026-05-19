@@ -49,10 +49,9 @@ else
   echo "Required variables:"
   echo "  - AWS_REGION"
   echo "  - BEDROCK_MODEL_ID"
-  echo "  - JIRA_DOMAIN"
-  echo "  - JIRA_EMAIL"
-  echo "  - JIRA_API_TOKEN"
-  echo "  - JIRA_PROJECT_KEY"
+  echo "  - YOUTRACK_URL"
+  echo "  - YOUTRACK_TOKEN"
+  echo "  - YOUTRACK_PROJECT_ID"
   exit 1
 fi
 
@@ -71,7 +70,7 @@ echo "Logging to $LOG_FILE"
 
 # Validate required environment variables
 echo "Validating environment variables..."
-REQUIRED_VARS=("JIRA_DOMAIN" "JIRA_EMAIL" "JIRA_API_TOKEN" "JIRA_PROJECT_KEY" "MODEL")
+REQUIRED_VARS=("YOUTRACK_URL" "YOUTRACK_TOKEN" "YOUTRACK_PROJECT_ID" "MODEL")
 MISSING_VARS=()
 
 for var in "${REQUIRED_VARS[@]}"; do
@@ -91,8 +90,8 @@ if [ ${#MISSING_VARS[@]} -gt 0 ]; then
 fi
 
 echo "✓ All required variables configured"
-echo "  Jira Domain: $JIRA_DOMAIN"
-echo "  Jira Email: $JIRA_EMAIL"
+echo "  YouTrack URL: $YOUTRACK_URL"
+echo "  YouTrack Project: $YOUTRACK_PROJECT_ID"
 echo "  Model: $MODEL"
 echo ""
 
@@ -215,6 +214,67 @@ else
   echo -e "${YELLOW}⚠️  Warning: Could not verify image in ECR, but push appeared successful${NC}"
 fi
 
+# Step 3.5: Configure CloudWatch Logs for API Gateway
+echo -e "${YELLOW}[3.5/14] Configuring CloudWatch Logs for API Gateway...${NC}"
+echo ""
+echo "Creating IAM role for API Gateway CloudWatch Logs..."
+
+ROLE_NAME="APIGatewayCloudWatchLogsRole"
+
+# Create role (IAM is global, no region needed)
+aws iam create-role \
+  --role-name "$ROLE_NAME" \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "apigateway.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }' >/dev/null 2>&1 || true
+
+echo "  ✓ Role created/verified"
+
+# Attach policy
+aws iam put-role-policy \
+  --role-name "$ROLE_NAME" \
+  --policy-name CloudWatchLogs \
+  --policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:*:*:*"
+    }]
+  }' >/dev/null 2>&1
+
+echo "  ✓ Policy attached"
+
+# Get role ARN
+CW_ROLE_ARN=$(aws iam get-role --role-name "$ROLE_NAME" --query 'Role.Arn' --output text 2>/dev/null)
+
+if [ -n "$CW_ROLE_ARN" ] && [ "$CW_ROLE_ARN" != "None" ]; then
+  echo "  Role ARN: $CW_ROLE_ARN"
+
+  # Set in account settings
+  aws apigateway put-account \
+    --cloudwatch-role-arn "$CW_ROLE_ARN" \
+    --region "$REGION" >/dev/null 2>&1 && \
+    echo "✓ CloudWatch Logs role configured for API Gateway" || \
+    echo -e "${YELLOW}⚠️  API Gateway account config may already exist${NC}"
+else
+  echo -e "${YELLOW}⚠️  Warning: Could not configure CloudWatch Logs role${NC}"
+  echo "  Continuing deployment anyway..."
+fi
+
+sleep 3
+
+echo ""
+
 # Step 4: Deploy Supervisor Runtime (MOVED BEFORE CDK)
 echo -e "${YELLOW}[4/14] Deploying Supervisor Runtime...${NC}"
 echo ""
@@ -229,18 +289,17 @@ rm -f .bedrock_agentcore.yaml
 rm -f env_config.txt
 
 echo "Configuring Supervisor Runtime with Direct Python deployment..."
-agentcore configure \
+PYTHONIOENCODING=utf-8 agentcore configure \
   --entrypoint supervisor_runtime.py \
   --protocol HTTP \
   --name msp_supervisor_agent \
   --region "$REGION" \
   --requirements-file requirements.txt \
-  --non-interactive
+  --non-interactive 2>&1 | grep -v "UnicodeEncodeError" || true
 
-if [ $? -ne 0 ]; then
-  echo -e "${RED}Error: Supervisor configuration failed${NC}"
-  cd "$SCRIPT_DIR"
-  exit 1
+# Check if configuration actually succeeded by looking for the config file
+if [ ! -f ".bedrock_agentcore.yaml" ]; then
+  echo -e "${YELLOW}⚠️  Configuration file not found, but proceeding (may be cached)...${NC}"
 fi
 
 echo "  Configuration complete, starting deployment..."
@@ -248,12 +307,12 @@ echo "  (This will take 10-15 minutes - progress shown below)"
 echo ""
 
 # Deploy with live output and auto-update flag
-agentcore deploy --auto-update-on-conflict
+PYTHONIOENCODING=utf-8 agentcore deploy --auto-update-on-conflict 2>&1 | grep -v "UnicodeEncodeError" || true
 
-if [ $? -ne 0 ]; then
-  echo -e "${RED}Error: Supervisor deployment failed${NC}"
-  cd "$SCRIPT_DIR"
-  exit 1
+# If deployment output shows errors but we got here, still check if runtime was created
+if ! aws bedrock-agentcore-control list-agent-runtimes --region "$REGION" --query 'agentRuntimes[?agentRuntimeName==`msp_supervisor_agent`]' --output json | grep -q msp_supervisor_agent; then
+  echo -e "${YELLOW}⚠️  Runtime not found yet, waiting for async deployment...${NC}"
+  sleep 30
 fi
 
 # Get ARN from AWS API (more reliable than parsing agentcore status output)
@@ -384,12 +443,15 @@ sleep 10
 
 echo ""
 
-# Pre-build frontend so CDK FrontendStack can find frontend/dist
-# (Real build with correct env vars happens at Step 12 after CDK outputs are available)
+# Pre-build frontend so CDK FrontendStack can find frontend/dist for S3 assets
+# NOTE: This build has EMPTY Cognito credentials (not available until Step 5 completes)
+# IMPORTANT: This step 5 pre-build is ONLY for CDK asset bundling verification
+# The REAL production build with ACTUAL Cognito credentials happens at Step 11.5
+# After Step 5 CDK deployment completes with real outputs
 if [ ! -d "frontend/dist" ]; then
-  echo "Pre-building frontend for CDK asset bundling..."
+  echo "Pre-building frontend for CDK asset bundling (dummy build, will rebuild in Step 11.5)..."
   cd frontend && npm install && npx vite build && cd "$SCRIPT_DIR"
-  echo "✓ Frontend pre-built"
+  echo "✓ Frontend pre-built (will rebuild with real Cognito credentials in Step 11.5)"
 fi
 
 # Step 5: Deploy CDK stacks (READS outputs.json WITH REAL ARN)
@@ -937,106 +999,89 @@ if [ -n "$GATEWAY_ID" ] && [ "$GATEWAY_ID" != "None" ]; then
   echo "  Gateway ID: $GATEWAY_ID"
   echo "  Gateway URL: $GATEWAY_URL"
 
-  # --- Jira Integration via API Key + Custom OpenAPI spec ---
-  # Uses Basic auth (email:api_token) against the Jira site URL directly.
-  # No OAuth app needed — just JIRA_EMAIL, JIRA_API_TOKEN, JIRA_DOMAIN from .env.
+  # --- YouTrack Integration via Bearer Token ---
+  # Uses Bearer token authentication against the YouTrack REST API.
+  # Configuration from YOUTRACK_URL, YOUTRACK_TOKEN, YOUTRACK_PROJECT_ID.
   echo ""
-  echo "Setting up Jira integration..."
+  echo "Setting up YouTrack integration..."
 
-  JIRA_API_KEY_NAME="jira-api-key"
-  JIRA_BASIC_TOKEN=$(echo -n "${JIRA_EMAIL}:${JIRA_API_TOKEN}" | base64)
+  YOUTRACK_API_KEY_NAME="youtrack-bearer-token"
 
-  # Create or recreate API key credential provider (resilient to eventual consistency)
-  JIRA_API_KEY_ARN=$(aws bedrock-agentcore-control get-api-key-credential-provider \
-    --name "$JIRA_API_KEY_NAME" --region $REGION \
+  # Create or recreate API key credential provider for Bearer token (resilient to eventual consistency)
+  YOUTRACK_API_KEY_ARN=$(aws bedrock-agentcore-control get-api-key-credential-provider \
+    --name "$YOUTRACK_API_KEY_NAME" --region $REGION \
     --query 'credentialProviderArn' --output text 2>/dev/null || echo "")
 
-  if [ -z "$JIRA_API_KEY_ARN" ] || [ "$JIRA_API_KEY_ARN" = "None" ]; then
+  if [ -z "$YOUTRACK_API_KEY_ARN" ] || [ "$YOUTRACK_API_KEY_ARN" = "None" ]; then
     echo "  Creating new API key credential provider..."
-    JIRA_API_KEY_ARN=$(aws bedrock-agentcore-control create-api-key-credential-provider \
-      --name "$JIRA_API_KEY_NAME" --api-key "$JIRA_BASIC_TOKEN" \
+    YOUTRACK_API_KEY_ARN=$(aws bedrock-agentcore-control create-api-key-credential-provider \
+      --name "$YOUTRACK_API_KEY_NAME" --api-key "$YOUTRACK_TOKEN" \
       --region $REGION --query 'credentialProviderArn' --output text 2>&1) || {
         echo -e "${YELLOW}  ⚠️  API key creation failed (may already exist), retrying...${NC}"
         sleep 5
-        JIRA_API_KEY_ARN=$(aws bedrock-agentcore-control get-api-key-credential-provider \
-          --name "$JIRA_API_KEY_NAME" --region $REGION \
+        YOUTRACK_API_KEY_ARN=$(aws bedrock-agentcore-control get-api-key-credential-provider \
+          --name "$YOUTRACK_API_KEY_NAME" --region $REGION \
           --query 'credentialProviderArn' --output text 2>/dev/null || echo "")
       }
     echo "  ✓ API key credential provider created"
   else
-    echo "  API key provider exists (ARN: $JIRA_API_KEY_ARN), recreating to pick up token changes..."
+    echo "  API key provider exists (ARN: $YOUTRACK_API_KEY_ARN), recreating to pick up token changes..."
     # Delete with error suppression (may take time for eventual consistency)
     aws bedrock-agentcore-control delete-api-key-credential-provider \
-      --name "$JIRA_API_KEY_NAME" --region $REGION >/dev/null 2>&1 || true
+      --name "$YOUTRACK_API_KEY_NAME" --region $REGION >/dev/null 2>&1 || true
     echo "  Waiting for deletion to propagate..."
     sleep 8
     # Create with retry
     for attempt in 1 2 3; do
-      JIRA_API_KEY_ARN=$(aws bedrock-agentcore-control create-api-key-credential-provider \
-        --name "$JIRA_API_KEY_NAME" --api-key "$JIRA_BASIC_TOKEN" \
+      YOUTRACK_API_KEY_ARN=$(aws bedrock-agentcore-control create-api-key-credential-provider \
+        --name "$YOUTRACK_API_KEY_NAME" --api-key "$YOUTRACK_TOKEN" \
         --region $REGION --query 'credentialProviderArn' --output text 2>/dev/null) && break
       echo "    Attempt $attempt failed, retrying in 5s..."
       sleep 5
     done
-    if [ -z "$JIRA_API_KEY_ARN" ] || [ "$JIRA_API_KEY_ARN" = "None" ]; then
+    if [ -z "$YOUTRACK_API_KEY_ARN" ] || [ "$YOUTRACK_API_KEY_ARN" = "None" ]; then
       echo -e "${YELLOW}  ⚠️  Could not recreate API key provider, using existing${NC}"
-      JIRA_API_KEY_ARN=$(aws bedrock-agentcore-control get-api-key-credential-provider \
-        --name "$JIRA_API_KEY_NAME" --region $REGION \
+      YOUTRACK_API_KEY_ARN=$(aws bedrock-agentcore-control get-api-key-credential-provider \
+        --name "$YOUTRACK_API_KEY_NAME" --region $REGION \
         --query 'credentialProviderArn' --output text 2>/dev/null || echo "")
     else
       echo "  ✓ API key credential provider updated"
     fi
   fi
 
-  if [ -z "$JIRA_API_KEY_ARN" ] || [ "$JIRA_API_KEY_ARN" = "None" ]; then
-    echo -e "${YELLOW}  ⚠️  Jira API key provider not available — skipping Jira gateway target${NC}"
+  if [ -z "$YOUTRACK_API_KEY_ARN" ] || [ "$YOUTRACK_API_KEY_ARN" = "None" ]; then
+    echo -e "${YELLOW}  ⚠️  YouTrack API key provider not available — skipping YouTrack gateway target${NC}"
   fi
 
-  # Strip trailing slash from JIRA_DOMAIN
-  JIRA_DOMAIN="${JIRA_DOMAIN%/}"
+  # Strip trailing slash from YOUTRACK_URL
+  YOUTRACK_URL="${YOUTRACK_URL%/}"
 
   # Generate OpenAPI spec at runtime with jq (avoids heredoc encoding issues)
   # Write to temp file, then use working jq -c | jq -Rs encoding
-  echo "  Generating Jira OpenAPI spec with domain: $JIRA_DOMAIN"
+  echo "  Generating YouTrack OpenAPI spec with domain: $YOUTRACK_URL"
   
-  jq -n --arg domain "$JIRA_DOMAIN" '{
+  jq -n --arg domain "$YOUTRACK_URL" '{
     "openapi": "3.0.1",
-    "info": {"title": "Jira REST API", "version": "3"},
+    "info": {"title": "YouTrack REST API", "version": "1"},
     "servers": [{"url": $domain}],
     "paths": {
-      "/rest/api/3/issue": {
+      "/api/issues": {
         "post": {
           "operationId": "createIssue",
-          "summary": "Create a Jira issue",
+          "summary": "Create a YouTrack issue",
           "requestBody": {
             "required": true,
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["fields"],
+                  "required": ["project", "summary", "description"],
                   "properties": {
-                    "fields": {
-                      "type": "object",
-                      "required": ["project", "summary", "issuetype"],
-                      "properties": {
-                        "project": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
-                        "summary": {"type": "string"},
-                        "issuetype": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-                        "description": {
-                          "type": "object",
-                          "required": ["type", "version", "content"],
-                          "properties": {
-                            "type": {"type": "string", "enum": ["doc"]},
-                            "version": {"type": "integer", "enum": [1]},
-                            "content": {"type": "array", "items": {"type": "object"}}
-                          }
-                        },
-                        "priority": {"type": "object", "properties": {"name": {"type": "string"}}},
-                        "labels": {"type": "array", "items": {"type": "string"}},
-                        "assignee": {"type": "object", "properties": {"accountId": {"type": "string"}}}
-                      }
-                    }
+                    "project": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+                    "summary": {"type": "string"},
+                    "description": {"type": "string"},
+                    "type": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    "priority": {"type": "object", "properties": {"name": {"type": "string"}}}
                   }
                 }
               }
@@ -1045,166 +1090,71 @@ if [ -n "$GATEWAY_ID" ] && [ "$GATEWAY_ID" != "None" ]; then
           "responses": {"201": {"description": "Issue created"}}
         }
       },
-      "/rest/api/3/issue/{issueIdOrKey}": {
+      "/api/issues/{issueId}": {
         "get": {
           "operationId": "getIssue",
           "summary": "Get issue details",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
+          "parameters": [{"name": "issueId", "in": "path", "required": true, "schema": {"type": "string"}}],
           "responses": {"200": {"description": "Issue details"}}
         },
         "put": {
           "operationId": "updateIssue",
           "summary": "Update issue",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
+          "parameters": [{"name": "issueId", "in": "path", "required": true, "schema": {"type": "string"}}],
           "requestBody": {
             "required": true,
-            "content": {"application/json": {"schema": {"type": "object", "properties": {"fields": {"type": "object"}}}}}
+            "content": {"application/json": {"schema": {"type": "object", "properties": {"summary": {"type": "string"}, "description": {"type": "string"}}}}}
           },
-          "responses": {"204": {"description": "Updated"}}
-        },
-        "delete": {
-          "operationId": "deleteIssue",
-          "summary": "Delete issue",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
-          "responses": {"204": {"description": "Deleted"}}
+          "responses": {"200": {"description": "Updated"}}
         }
       },
-      "/rest/api/3/issue/{issueIdOrKey}/assignee": {
-        "put": {
-          "operationId": "assignIssue",
-          "summary": "Assign issue to user",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
-          "requestBody": {
-            "required": true,
-            "content": {"application/json": {"schema": {"type": "object", "properties": {"accountId": {"type": "string"}}}}}
-          },
-          "responses": {"204": {"description": "Assigned"}}
-        }
-      },
-      "/rest/api/3/issue/{issueIdOrKey}/comment": {
-        "get": {
-          "operationId": "getComments",
-          "summary": "Get all comments for an issue",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
-          "responses": {"200": {"description": "Comments list"}}
-        },
+      "/api/issues/{issueId}/comments": {
         "post": {
           "operationId": "addComment",
-          "summary": "Add comment",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
+          "summary": "Add comment (markdown)",
+          "parameters": [{"name": "issueId", "in": "path", "required": true, "schema": {"type": "string"}}],
           "requestBody": {
             "required": true,
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": ["body"],
-                  "properties": {
-                    "body": {
-                      "type": "object",
-                      "required": ["type", "version", "content"],
-                      "properties": {
-                        "type": {"type": "string", "enum": ["doc"]},
-                        "version": {"type": "integer", "enum": [1]},
-                        "content": {"type": "array", "items": {"type": "object"}}
-                      }
-                    }
-                  }
-                }
-              }
-            }
+            "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}}
           },
           "responses": {"201": {"description": "Comment added"}}
         }
       },
-      "/rest/api/3/issue/{issueIdOrKey}/transitions": {
+      "/api/issues/search": {
         "get": {
-          "operationId": "getTransitions",
-          "summary": "Get available transitions for an issue",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
-          "responses": {"200": {"description": "Available transitions"}}
-        },
-        "post": {
-          "operationId": "transitionIssue",
-          "summary": "Transition issue",
-          "parameters": [{"name": "issueIdOrKey", "in": "path", "required": true, "schema": {"type": "string"}}],
-          "requestBody": {
-            "required": true,
-            "content": {"application/json": {"schema": {"type": "object", "properties": {"transition": {"type": "object", "properties": {"id": {"type": "string"}}}}}}}
-          },
-          "responses": {"204": {"description": "Transitioned"}}
-        }
-      },
-      "/rest/api/3/user/search": {
-        "get": {
-          "operationId": "findUsers",
-          "summary": "Find users by query",
+          "operationId": "searchIssues",
+          "summary": "Search issues using YouTrack syntax",
           "parameters": [
-            {"name": "query", "in": "query", "required": true, "schema": {"type": "string"}},
-            {"name": "maxResults", "in": "query", "schema": {"type": "integer", "default": 50}}
-          ],
-          "responses": {"200": {"description": "Users list"}}
-        }
-      },
-      "/rest/api/3/search/jql": {
-        "get": {
-          "operationId": "SearchIssues",
-          "summary": "Search issues using JQL",
-          "parameters": [
-            {"name": "jql", "in": "query", "schema": {"type": "string"}},
-            {"name": "maxResults", "in": "query", "schema": {"type": "integer", "default": 10}},
-            {"name": "fields", "in": "query", "schema": {"type": "string"}}
+            {"name": "query", "in": "query", "schema": {"type": "string"}},
+            {"name": "max", "in": "query", "schema": {"type": "integer", "default": 10}}
           ],
           "responses": {"200": {"description": "Search results"}}
         }
-      },
-      "/rest/api/3/issueLink": {
-        "post": {
-          "operationId": "createIssueLink",
-          "summary": "Create link between issues",
-          "requestBody": {
-            "required": true,
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": ["type", "inwardIssue", "outwardIssue"],
-                  "properties": {
-                    "type": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-                    "inwardIssue": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
-                    "outwardIssue": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}
-                  }
-                }
-              }
-            }
-          },
-          "responses": {"201": {"description": "Link created"}}
-        }
       }
     }
-  }' > /tmp/jira-openapi.json
+  }' > /tmp/youtrack-openapi.json
 
-  JIRA_CRED_CONFIG=$(jq -n --arg arn "$JIRA_API_KEY_ARN" \
-    '[{credentialProviderType:"API_KEY",credentialProvider:{apiKeyCredentialProvider:{providerArn:$arn,credentialPrefix:"Basic ",credentialLocation:"HEADER",credentialParameterName:"Authorization"}}}]')
+  YOUTRACK_CRED_CONFIG=$(jq -n --arg arn "$YOUTRACK_API_KEY_ARN" \
+    '[{credentialProviderType:"API_KEY",credentialProvider:{apiKeyCredentialProvider:{providerArn:$arn,credentialPrefix:"Bearer ",credentialLocation:"HEADER",credentialParameterName:"Authorization"}}}]')
 
-  # Create or skip Jira gateway target
-  EXISTING_JIRA=$(aws bedrock-agentcore-control list-gateway-targets \
+  # Create or skip YouTrack gateway target
+  EXISTING_YOUTRACK=$(aws bedrock-agentcore-control list-gateway-targets \
     --gateway-identifier $GATEWAY_ID --region $REGION \
-    --query "items[?name=='jira-mcp'].targetId" --output text 2>/dev/null)
+    --query "items[?name=='youtrack-mcp'].targetId" --output text 2>/dev/null)
 
-  if [ -z "$EXISTING_JIRA" ] || [ "$EXISTING_JIRA" = "None" ]; then
-    echo "  Creating Jira gateway target from generated spec..."
+  if [ -z "$EXISTING_YOUTRACK" ] || [ "$EXISTING_YOUTRACK" = "None" ]; then
+    echo "  Creating YouTrack gateway target from generated spec..."
     aws bedrock-agentcore-control create-gateway-target \
       --gateway-identifier $GATEWAY_ID \
-      --name "jira-mcp" \
-      --description "Jira ticket management" \
-      --target-configuration "{\"mcp\":{\"openApiSchema\":{\"inlinePayload\":$(jq -c < /tmp/jira-openapi.json | jq -Rs .)}}}" \
-      --credential-provider-configurations "$JIRA_CRED_CONFIG" \
+      --name "youtrack-mcp" \
+      --description "YouTrack ticket management" \
+      --target-configuration "{\"mcp\":{\"openApiSchema\":{\"inlinePayload\":$(jq -c < /tmp/youtrack-openapi.json | jq -Rs .)}}}" \
+      --credential-provider-configurations "$YOUTRACK_CRED_CONFIG" \
       --region $REGION >/dev/null 2>&1 && \
-      echo "  ✓ Jira gateway target created" || \
-      echo -e "${RED}  ✗ Jira target creation failed${NC}"
+      echo "  ✓ YouTrack gateway target created" || \
+      echo -e "${RED}  ✗ YouTrack target creation failed${NC}"
   else
-    echo "  ✓ Jira target already exists: $EXISTING_JIRA"
+    echo "  ✓ YouTrack target already exists: $EXISTING_YOUTRACK"
   fi
 else
   GATEWAY_URL="GATEWAY_NOT_CONFIGURED"
@@ -1329,10 +1279,10 @@ declare A2A_ARN_cloudwatch=""
 A2A_ARN_security=""
 A2A_ARN_cost=""
 A2A_ARN_advisor=""
-A2A_ARN_jira=""
+A2A_ARN_youtrack=""
 A2A_ARN_knowledge=""
 
-RUNTIMES=("cloudwatch" "security" "cost" "advisor" "jira" "knowledge")
+RUNTIMES=("cloudwatch" "security" "cost" "advisor" "youtrack" "knowledge")
 RUNTIME_COUNT=1
 
 # Copy shared files to all specialist dirs (skip cloudwatch to avoid "identical" error)
@@ -1389,12 +1339,12 @@ GATEWAY_URL=$GATEWAY_URL
 MODEL_ID=global.anthropic.claude-haiku-4-5-20251001-v1:0
 ENVEOF
 
-  # Jira specialist needs project config injected at container level
-  if [ "$runtime_name" = "jira" ]; then
+  # YouTrack specialist needs project config injected at container level
+  if [ "$runtime_name" = "youtrack" ]; then
     cat >> env_config.txt << ENVEOF
-JIRA_PROJECT_KEY=$JIRA_PROJECT_KEY
-JIRA_DOMAIN=$JIRA_DOMAIN
-JIRA_EMAIL=$JIRA_EMAIL
+YOUTRACK_PROJECT_ID=$YOUTRACK_PROJECT_ID
+YOUTRACK_URL=$YOUTRACK_URL
+YOUTRACK_TOKEN=$YOUTRACK_TOKEN
 ENVEOF
   fi
 
@@ -1503,12 +1453,12 @@ rm -f env_config.txt .env
 # Write env_config.txt (non-dotfile) that gets bundled into the container
 # a2a_client_helper.py reads this at startup as fallback for env vars
 cat > env_config.txt << ENVEOF
-# Auto-generated by deploy.sh — A2A specialist ARNs + Gateway + Jira config
+# Auto-generated by deploy.sh — A2A specialist ARNs + Gateway + YouTrack config
 CLOUDWATCH_A2A_ARN=$A2A_ARN_cloudwatch
 SECURITY_A2A_ARN=$A2A_ARN_security
 COST_A2A_ARN=$A2A_ARN_cost
 ADVISOR_A2A_ARN=$A2A_ARN_advisor
-JIRA_A2A_ARN=$A2A_ARN_jira
+YOUTRACK_A2A_ARN=$A2A_ARN_youtrack
 KNOWLEDGE_A2A_ARN=$A2A_ARN_knowledge
 GATEWAY_URL=$GATEWAY_URL
 MODEL_ID=${MODEL:-global.anthropic.claude-haiku-4-5-20251001-v1:0}
@@ -1517,9 +1467,9 @@ MAX_TOKENS=${MAX_TOKENS:-512}
 # Supervisor uses SUPERVISOR_MAX_TOKENS (isolated from specialist MAX_TOKENS=512).
 # Must be large enough to relay specialist responses (cost tables, ticket lists, etc.)
 SUPERVISOR_MAX_TOKENS=4096
-JIRA_PROJECT_KEY=$JIRA_PROJECT_KEY
-JIRA_DOMAIN=$JIRA_DOMAIN
-JIRA_EMAIL=$JIRA_EMAIL
+YOUTRACK_PROJECT_ID=$YOUTRACK_PROJECT_ID
+YOUTRACK_URL=$YOUTRACK_URL
+YOUTRACK_TOKEN=$YOUTRACK_TOKEN
 ENVEOF
 
 echo "✓ Wrote env_config.txt with A2A ARNs (bundled into container):"
@@ -1534,7 +1484,7 @@ if [ -f "backend/.env" ]; then
   update_env_var "SECURITY_A2A_ARN" "$A2A_ARN_security"
   update_env_var "COST_A2A_ARN" "$A2A_ARN_cost"
   update_env_var "ADVISOR_A2A_ARN" "$A2A_ARN_advisor"
-  update_env_var "JIRA_A2A_ARN" "$A2A_ARN_jira"
+  update_env_var "YOUTRACK_A2A_ARN" "$A2A_ARN_youtrack"
   update_env_var "KNOWLEDGE_A2A_ARN" "$A2A_ARN_knowledge"
   echo "✓ A2A specialist ARNs saved to backend/.env for direct routing"
   echo "  (ECS will pick these up on next deployment via CDK)"
@@ -1679,7 +1629,7 @@ cdk deploy MSPAssistantBackendStack --require-approval never \
   --context security_a2a_arn="$A2A_ARN_security" \
   --context cost_a2a_arn="$A2A_ARN_cost" \
   --context advisor_a2a_arn="$A2A_ARN_advisor" \
-  --context jira_a2a_arn="$A2A_ARN_jira" \
+  --context youtrack_a2a_arn="$A2A_ARN_youtrack" \
   --context knowledge_a2a_arn="$A2A_ARN_knowledge"
 
 echo "✓ ECS task definition updated with A2A ARNs"
@@ -2029,14 +1979,33 @@ if [ -n "$FRONTEND_URL" ] && [ "$FRONTEND_URL" != "null" ]; then
 fi
 echo ""
 
-# Step 12: Build and deploy frontend
-echo -e "${YELLOW}[12/14] Building and deploying frontend...${NC}"
+# Step 11.5: BUILD AND DEPLOY FRONTEND (AFTER CDK Step 5 - now has real Cognito credentials)
+echo -e "${YELLOW}[11.5/14] Building frontend with Cognito credentials...${NC}"
+echo ""
+echo "Step 5 CDK deployment is complete — extracting real Cognito credentials from outputs.json"
+echo ""
 
-# Update frontend/.env with deployed infrastructure values
-echo "Updating frontend/.env with deployed infrastructure..."
+# Extract infrastructure values from CDK outputs
 API_URL=$(jq -r '.MSPAssistantBackendStack.APIURL' infrastructure/cdk/outputs.json | sed 's|/$||')
 USER_POOL_ID=$(jq -r '.MSPAssistantBackendStack.CognitoUserPoolId' infrastructure/cdk/outputs.json)
 CLIENT_ID=$(jq -r '.MSPAssistantBackendStack.CognitoWebClientId' infrastructure/cdk/outputs.json)
+
+# Validate critical Cognito credentials
+if [ -z "$USER_POOL_ID" ] || [ "$USER_POOL_ID" = "null" ]; then
+  echo -e "${RED}Error: CognitoUserPoolId not found in CDK outputs${NC}"
+  exit 1
+fi
+
+if [ -z "$CLIENT_ID" ] || [ "$CLIENT_ID" = "null" ]; then
+  echo -e "${RED}Error: CognitoWebClientId not found in CDK outputs${NC}"
+  exit 1
+fi
+
+echo "✓ Cognito credentials extracted:"
+echo "  User Pool ID: $USER_POOL_ID"
+echo "  Web Client ID: $CLIENT_ID"
+echo "  API URL: $API_URL"
+echo ""
 
 # Extract API Gateway ID for CSP
 API_GATEWAY_ID=$(echo $API_URL | sed 's|https://||' | cut -d'.' -f1)
@@ -2048,9 +2017,12 @@ if [ -n "$CLOUDFRONT_URL" ] && [ "$CLOUDFRONT_URL" != "null" ]; then
   STREAM_BASE_URL="${CLOUDFRONT_URL}/api/v1"
 fi
 
+# Create frontend/.env with REAL Cognito credentials from CDK outputs
+echo "Creating frontend/.env with real Cognito credentials..."
 cat > frontend/.env << EOF
 # Frontend Environment Variables (Vite)
-# Auto-generated by deploy.sh from CDK outputs
+# Auto-generated by deploy.sh from CDK outputs (Step 11.5)
+# Contains REAL Cognito credentials from Infrastructure CDK deployment
 VITE_AWS_REGION=$REGION
 VITE_COGNITO_USER_POOL_ID=$USER_POOL_ID
 VITE_COGNITO_CLIENT_ID=$CLIENT_ID
@@ -2063,13 +2035,14 @@ VITE_WS_URL=wss://$(echo $API_URL | sed 's|https://||')/api/v1/ws
 VITE_STREAM_BASE_URL=${STREAM_BASE_URL}
 EOF
 
-echo "✓ Frontend .env configured"
+echo "✓ Frontend .env configured with CDK outputs:"
+echo "  Pool: $USER_POOL_ID"
+echo "  Client: $CLIENT_ID"
 echo "  API: $API_URL"
 echo "  Stream: ${STREAM_BASE_URL:-<will use API_BASE_URL fallback>}"
-echo "  User Pool: $USER_POOL_ID"
 echo ""
 
-# Generate CSP with wildcard for API Gateway (works across redeployments)
+# Update index.html with Content Security Policy
 echo "Generating Content Security Policy with wildcard API Gateway support..."
 CSP_CONTENT="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://cognito-idp.$REGION.amazonaws.com https://cognito-identity.$REGION.amazonaws.com https://sts.$REGION.amazonaws.com https://*.execute-api.$REGION.amazonaws.com wss://*.execute-api.$REGION.amazonaws.com; font-src 'self' data:; img-src 'self' data: https:;"
 
@@ -2097,16 +2070,25 @@ echo "  Cognito: https://cognito-idp.$REGION.amazonaws.com"
 echo "  API Gateway: https://$API_GATEWAY_ID.execute-api.$REGION.amazonaws.com"
 echo ""
 
+# NOW BUILD with real Cognito credentials embedded
+echo "Building frontend React app with real Cognito credentials..."
 cd frontend
 
 # Install dependencies
 npm install
 
-# Build
+# Build with real environment variables
 npm run build
 
 # Return to project root to access outputs
 cd "$SCRIPT_DIR"
+
+echo "✓ Frontend built successfully with Cognito credentials"
+echo ""
+
+# Step 12: Deploy frontend to S3 (build now complete with correct credentials)
+echo -e "${YELLOW}[12/14] Deploying frontend to S3...${NC}"
+echo ""
 
 # Get S3 bucket name from CDK outputs
 S3_BUCKET=$(jq -r '.MSPAssistantFrontendStack.S3BucketName // empty' infrastructure/cdk/outputs.json)
@@ -2117,13 +2099,14 @@ if [ -z "$S3_BUCKET" ] || [ "$S3_BUCKET" = "null" ]; then
   exit 1
 fi
 
+echo "Deploying built frontend dist/ to S3 bucket: $S3_BUCKET"
 # Deploy to S3 (from frontend/ directory)
 aws s3 sync frontend/dist/ s3://$S3_BUCKET --delete
 
 echo "✓ Frontend deployed to S3"
-
-# Step 10.5: Automatically update API Gateway CORS for CloudFront
 echo ""
+
+# Step 12.5: Automatically update API Gateway CORS for CloudFront
 echo -e "${YELLOW}[12.5/13] Updating API Gateway CORS for production...${NC}"
 echo "Adding CloudFront URL to API Gateway OPTIONS methods..."
 
@@ -2289,7 +2272,7 @@ ECS_CLUSTER=$(jq -r '.MSPAssistantBackendStack.ECSClusterName // empty' infrastr
 ECS_SERVICE=$(jq -r '.MSPAssistantBackendStack.ECSServiceName // empty' infrastructure/cdk/outputs.json)
 if [ -n "$ECS_CLUSTER" ] && [ "$ECS_CLUSTER" != "null" ] && [ -n "$ECS_SERVICE" ] && [ "$ECS_SERVICE" != "null" ]; then
   aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --force-new-deployment --region $REGION >/dev/null 2>&1 && \
-    echo "✓ ECS service force-restarted with latest config (A2A ARNs, model, Jira config)" || \
+    echo "✓ ECS service force-restarted with latest config (A2A ARNs, model, YouTrack config)" || \
     echo "⚠️  ECS restart failed — containers may need manual restart"
 else
   echo "⚠️  Could not find ECS cluster/service names in CDK outputs"

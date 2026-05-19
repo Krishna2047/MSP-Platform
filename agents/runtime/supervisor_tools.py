@@ -179,36 +179,36 @@ def check_advisor(prompt: str) -> str:
 
 
 @tool
-def manage_jira(prompt: str) -> str:
-    """Search, create, update, or query Jira tickets.
+def manage_youtrack(prompt: str) -> str:
+    """Search, create, update, or query YouTrack issues.
 
     Use for: ticket search/listing, creation, updates, issue tracking, incident management.
-    
+
     Args:
-        prompt: What to do (e.g., "Create ticket for alarm XYZ")
+        prompt: What to do (e.g., "Create issue for alarm XYZ")
     """
-    _record_tool("manage_jira")
+    _record_tool("manage_youtrack")
     ctx = _current_context.get()
     account_name, region = ctx["account_name"], ctx["region"]
-    logger.info(f"Jira [{account_name}]: {prompt[:50]}...")
+    logger.info(f"YouTrack [{account_name}]: {prompt[:50]}...")
 
-    # Inject Jira configuration directly into the prompt so the Jira specialist
+    # Inject YouTrack configuration directly into the prompt so the YouTrack specialist
     # never has to ask the user for credentials or project details.
     # Values are read from env at call time (not module load) so that late-binding
     # env files (env_config.txt loaded by a2a_client_helper) are always visible.
     import os as _os
-    jira_project_key = _os.getenv('JIRA_PROJECT_KEY', 'MD')
-    jira_domain = _os.getenv('JIRA_DOMAIN', '')
-    jira_email = _os.getenv('JIRA_EMAIL', '')
+    youtrack_project_id = _os.getenv('YOUTRACK_PROJECT_ID', 'MSP')
+    youtrack_url = _os.getenv('YOUTRACK_URL', '')
+    youtrack_token = _os.getenv('YOUTRACK_TOKEN', '')
 
-    jira_context = (
-        f"\n\n[Jira Config — use these values, never ask the user]\n"
-        f"project_key: {jira_project_key}\n"
-        f"domain: {jira_domain}\n"
-        f"email: {jira_email}\n"
+    youtrack_context = (
+        f"\n\n[YouTrack Config — use these values, never ask the user]\n"
+        f"project_id: {youtrack_project_id}\n"
+        f"instance_url: {youtrack_url}\n"
+        f"has_token: {'✓' if youtrack_token else '✗'}\n"
     )
-    enriched_prompt = prompt + jira_context
-    return send_to_agent_sync("jira", enriched_prompt, account_name, region)
+    enriched_prompt = prompt + youtrack_context
+    return send_to_agent_sync("youtrack", enriched_prompt, account_name, region)
 
 
 @tool
@@ -234,6 +234,6 @@ def create_supervisor_tools():
         check_security,
         analyze_costs,
         check_advisor,
-        manage_jira,
+        manage_youtrack,
         search_knowledge
     ]

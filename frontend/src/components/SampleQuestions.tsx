@@ -4,7 +4,7 @@
  *
  * Renders a set of pre-written questions grouped by AWS service domain
  * (Supervisor, Cost Explorer, Security Hub, Trusted Advisor, CloudWatch,
- * Knowledge Base, Jira). Each group is an `ExpandableSection`; the
+ * Knowledge Base, YouTrack). Each group is an `ExpandableSection`; the
  * CloudWatch section is open by default because it is the most commonly
  * used domain.
  *
@@ -85,7 +85,7 @@ export function SampleQuestions({ onQuestionClick }: SampleQuestionsProps) {
       defaultExpanded: false,
     },
     {
-      title: 'Jira',
+      title: 'YouTrack',
       questions: [
         'Create a bug ticket for login issue',
         'Create task for database optimization',

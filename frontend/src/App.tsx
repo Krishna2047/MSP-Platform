@@ -3,19 +3,17 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider } from './components/auth/AuthProvider';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import SignInPage from './pages/SignInPage';
-import MainAppPage from './pages/MainAppPage';
+import DashboardPage from './pages/DashboardPage';
+import CostsPage from './pages/CostsPage';
+import ChatPage from './pages/ChatPage';
+import ReportsPage from './pages/ReportsPage';
+import AlertsPage from './pages/AlertsPage';
+import AdminPage from './pages/AdminPage';
 
 /**
  * Root application component.
  *
- * Sets up the React Router tree and wraps all routes in `AuthProvider` so that
- * authentication state is available everywhere in the tree.
- *
- * Route structure:
- * - `/login`  — public sign-in page (no auth required)
- * - `/app`    — main chat/dashboard page, guarded by `ProtectedRoute`
- * - `/` and any unknown path — redirect to `/app` (which then redirects to
- *   `/login` if the user is not authenticated)
+ * Sets up the React Router tree with all pages for the MSP Assistant platform.
  */
 function App() {
   return (
@@ -24,20 +22,61 @@ function App() {
         <Routes>
           {/* Public routes */}
           <Route path="/login" element={<SignInPage />} />
-          
-          {/* Protected routes */}
-          <Route 
-            path="/app" 
+
+          {/* Protected routes - all pages */}
+          <Route
+            path="/dashboard"
             element={
               <ProtectedRoute>
-                <MainAppPage />
+                <DashboardPage />
               </ProtectedRoute>
-            } 
+            }
           />
-          
-          {/* Default redirect to app (will redirect to login if not authenticated) */}
-          <Route path="/" element={<Navigate to="/app" replace />} />
-          <Route path="*" element={<Navigate to="/app" replace />} />
+          <Route
+            path="/costs"
+            element={
+              <ProtectedRoute>
+                <CostsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/chat"
+            element={
+              <ProtectedRoute>
+                <ChatPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/reports"
+            element={
+              <ProtectedRoute>
+                <ReportsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/alerts"
+            element={
+              <ProtectedRoute>
+                <AlertsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/admin"
+            element={
+              <ProtectedRoute>
+                <AdminPage />
+              </ProtectedRoute>
+            }
+          />
+
+          {/* Default redirect to dashboard (will redirect to login if not authenticated) */}
+          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/app" element={<Navigate to="/dashboard" replace />} />
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
       </AuthProvider>
     </BrowserRouter>

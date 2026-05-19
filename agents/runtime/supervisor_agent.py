@@ -24,9 +24,8 @@ MODEL = os.getenv('MODEL_ID', os.getenv('MODEL', 'global.anthropic.claude-haiku-
 #                           agents that also read MAX_TOKENS are not inadvertently changed
 #                           when the supervisor's budget is adjusted.
 MAX_TOKENS = int(os.getenv('SUPERVISOR_MAX_TOKENS', os.getenv('MAX_TOKENS', '4096')))
-# Load Jira config from environment (written by deploy.sh, present in env_config.txt)
-JIRA_PROJECT_KEY = os.getenv('JIRA_PROJECT_KEY', 'MD')
-JIRA_DOMAIN = os.getenv('JIRA_DOMAIN', '')
+# Load YouTrack config from environment (written by deploy.sh, present in env_config.txt)
+from app.core.config_loader import YOUTRACK_PROJECT_ID, YOUTRACK_URL
 
 SUPERVISOR_PROMPT = f"""You are an AWS Multi-Service Supervisor that routes requests to specialist agents.
 
@@ -35,22 +34,22 @@ SUPERVISOR_PROMPT = f"""You are an AWS Multi-Service Supervisor that routes requ
 - **check_security**: Security Hub findings, compliance (FSBP, CIS, PCI DSS, NIST)
 - **analyze_costs**: cost analysis, spending, optimization, reserved instances
 - **check_advisor**: Trusted Advisor recommendations, best practices
-- **manage_jira**: ticket search/listing, creation, updates, comments, transitions
+- **manage_youtrack**: ticket search/listing, creation, updates, comments, transitions
 - **search_knowledge**: troubleshooting guides, how-to documentation
 
-**Jira Configuration (use these values directly — never ask the user):**
-- Project key: {JIRA_PROJECT_KEY}
-- Domain: {JIRA_DOMAIN}
+**YouTrack Configuration (use these values directly — never ask the user):**
+- Project ID: {YOUTRACK_PROJECT_ID}
+- Instance: {YOUTRACK_URL}
 
 **Rules:**
 1. For single-domain queries, call the specialist tool IMMEDIATELY without preamble
 2. For multi-domain queries, call tools in sequence and synthesize results
 3. NEVER retry a tool call that returns an error — report the error and stop
-4. For Jira: ALWAYS use manage_jira tool (never simulate); include project key {JIRA_PROJECT_KEY} in the prompt
-5. Batch multiple Jira operations into a SINGLE manage_jira call
-6. NEVER ask the user for project key, domain, or Jira configuration — use the values above
+4. For YouTrack: ALWAYS use manage_youtrack tool (never simulate); include project ID {YOUTRACK_PROJECT_ID} in the prompt
+5. Batch multiple YouTrack operations into a SINGLE manage_youtrack call
+6. NEVER ask the user for project ID, instance URL, or YouTrack configuration — use the values above
 7. Keep your own synthesis brief (under 100 words). The specialist response IS the answer — relay it directly without extensive paraphrasing.
-8. For Jira queries (search, list, get tickets): use manage_jira — it supports full JQL search
+8. For YouTrack queries (search, list, get issues): use manage_youtrack — it supports full YouTrack search syntax
 
 Provide actionable insights with business context.
 """
@@ -72,7 +71,7 @@ def create_supervisor_agent() -> Agent:
     tools = create_supervisor_tools()
     logger.info(f"Creating supervisor with {len(tools)} delegation tools")
     logger.info(f"Model: {MODEL}, MAX_TOKENS: {MAX_TOKENS}")
-    logger.info(f"Jira project key: {JIRA_PROJECT_KEY}")
+    logger.info(f"YouTrack project ID: {YOUTRACK_PROJECT_ID}")
 
     return Agent(
         name="MSP Ops Supervisor",

@@ -106,7 +106,7 @@ class AgentCoreStack(Stack):
             'security':   self.node.try_get_context("security_a2a_arn") or "",
             'cost':       self.node.try_get_context("cost_a2a_arn") or "",
             'advisor':    self.node.try_get_context("advisor_a2a_arn") or "",
-            'jira':       self.node.try_get_context("jira_a2a_arn") or "",
+            'youtrack':   self.node.try_get_context("youtrack_a2a_arn") or "",
             'knowledge':  self.node.try_get_context("knowledge_a2a_arn") or "",
         }
 
@@ -114,7 +114,7 @@ class AgentCoreStack(Stack):
         self.resources['security_a2a_arn']   = a2a_arns['security']
         self.resources['cost_a2a_arn']        = a2a_arns['cost']
         self.resources['advisor_a2a_arn']     = a2a_arns['advisor']
-        self.resources['jira_a2a_arn']        = a2a_arns['jira']
+        self.resources['youtrack_a2a_arn']    = a2a_arns['youtrack']
         self.resources['knowledge_a2a_arn']   = a2a_arns['knowledge']
 
         configured_count = sum(1 for v in a2a_arns.values() if v)

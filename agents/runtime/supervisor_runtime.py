@@ -229,7 +229,7 @@ async def invoke(request: Request):
                 "check_security": "security",
                 "analyze_costs": "cost",
                 "check_advisor": "advisor",
-                "manage_jira": "jira",
+                "manage_youtrack": "youtrack",
                 "search_knowledge": "knowledge"
             }
 

@@ -36,7 +36,7 @@ SPECIALIST_ARN_MAP: Dict[str, str] = {
     "security":   os.getenv("SECURITY_A2A_ARN", ""),
     "cost":       os.getenv("COST_A2A_ARN", ""),
     "advisor":    os.getenv("ADVISOR_A2A_ARN", ""),
-    "jira":       os.getenv("JIRA_A2A_ARN", ""),
+    "youtrack":   os.getenv("YOUTRACK_A2A_ARN", ""),
     "knowledge":  os.getenv("KNOWLEDGE_A2A_ARN", ""),
 }
 
@@ -88,7 +88,7 @@ class DirectRouterClient:
 
         Args:
             agent_hint: Domain key — one of cloudwatch, security, cost, advisor,
-                        jira, knowledge.
+                        youtrack, knowledge.
 
         Returns:
             True if the corresponding env-var ARN was set at startup (non-empty
@@ -110,7 +110,7 @@ class DirectRouterClient:
         Invoke a specialist A2A runtime directly.
 
         Args:
-            agent_key: One of cloudwatch, security, cost, advisor, jira, knowledge
+            agent_key: One of cloudwatch, security, cost, advisor, youtrack, knowledge
             prompt: User's question (plain text, no metadata prefix needed here)
             account_name: Customer account name (or "default" for MSP account)
             region: AWS region
@@ -126,20 +126,6 @@ class DirectRouterClient:
 
         if not session_id:
             session_id = str(uuid.uuid4())
-
-        # Enrich prompt with Jira config when routing directly (supervisor path
-        # does this in supervisor_tools.py; direct path must do it here)
-        if agent_key == "jira":
-            jira_project_key = os.getenv("JIRA_PROJECT_KEY", "")
-            jira_domain = os.getenv("JIRA_DOMAIN", "")
-            jira_email = os.getenv("JIRA_EMAIL", "")
-            jira_ctx = (
-                f"\n\n[Jira Config — use these values, never ask the user]\n"
-                f"project_key: {jira_project_key}\n"
-                f"domain: {jira_domain}\n"
-                f"email: {jira_email}\n"
-            )
-            prompt = prompt + jira_ctx
 
         # Prepend metadata JSON prefix — same pattern as a2a_client_helper.py
         # context_tools.py._extract_metadata_prompt() reads this to set account context
