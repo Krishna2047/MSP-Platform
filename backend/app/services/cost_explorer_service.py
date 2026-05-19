@@ -490,19 +490,42 @@ class CostExplorerService:
         ]
 
     async def get_filter_options(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
-        start, end = self._normalize_dates(start_date, end_date, default_days=365)
-        cache_key = self._cache_key(func="filter_options", start=start, end=end)
+        try:
+            start, end = self._normalize_dates(start_date, end_date, default_days=365)
+            cache_key = self._cache_key(func="filter_options", start=start, end=end)
 
-        def fetch():
+            def fetch():
+                return {
+                    "accounts": self._paginate_dimension_values("LINKED_ACCOUNT", start, end),
+                    "regions": self._paginate_dimension_values("REGION", start, end),
+                    "services": self._paginate_dimension_values("SERVICE", start, end),
+                    "usage_types": self._paginate_dimension_values("USAGE_TYPE", start, end),
+                    "record_types": self._paginate_dimension_values("RECORD_TYPE", start, end),
+                    "environment": self._get_tag_values("Environment", start, end),
+                    "team": self._get_tag_values("Team", start, end),
+                    "cost_center": self._get_tag_values("CostCenter", start, end),
+                    "presets": [
+                        {"id": "last-7", "label": "Last 7 days"},
+                        {"id": "last-30", "label": "Last 30 days"},
+                        {"id": "last-90", "label": "Last 90 days"},
+                        {"id": "month-to-date", "label": "Month to date"},
+                    ],
+                    "comparison_dimensions": list(SUPPORTED_GROUP_BYS.keys()),
+                    "drilldown_dimensions": list(DRILLDOWN_DIMENSIONS.keys()),
+                }
+
+            return self._get_cached_or_fetch(cache_key, fetch)
+        except Exception as e:
+            logger.warning(f"AWS filter options API failed ({e}), returning demo options")
             return {
-                "accounts": self._paginate_dimension_values("LINKED_ACCOUNT", start, end),
-                "regions": self._paginate_dimension_values("REGION", start, end),
-                "services": self._paginate_dimension_values("SERVICE", start, end),
-                "usage_types": self._paginate_dimension_values("USAGE_TYPE", start, end),
-                "record_types": self._paginate_dimension_values("RECORD_TYPE", start, end),
-                "environment": self._get_tag_values("Environment", start, end),
-                "team": self._get_tag_values("Team", start, end),
-                "cost_center": self._get_tag_values("CostCenter", start, end),
+                "accounts": [{"id": "account1", "name": "Production"}],
+                "regions": [{"id": "ap-northeast-2", "name": "ap-northeast-2"}],
+                "services": [{"id": "Amazon EC2", "name": "EC2"}, {"id": "Amazon RDS", "name": "RDS"}, {"id": "Amazon S3", "name": "S3"}],
+                "usage_types": [{"id": "On-Demand", "name": "On-Demand"}],
+                "record_types": [{"id": "Usage", "name": "Usage"}],
+                "environment": [{"id": "Production", "name": "Production"}],
+                "team": [{"id": "DevOps", "name": "DevOps"}],
+                "cost_center": [],
                 "presets": [
                     {"id": "last-7", "label": "Last 7 days"},
                     {"id": "last-30", "label": "Last 30 days"},
@@ -512,8 +535,6 @@ class CostExplorerService:
                 "comparison_dimensions": list(SUPPORTED_GROUP_BYS.keys()),
                 "drilldown_dimensions": list(DRILLDOWN_DIMENSIONS.keys()),
             }
-
-        return self._get_cached_or_fetch(cache_key, fetch)
 
     async def get_dashboard_data(self, start_date: Optional[str] = None, end_date: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
         try:
@@ -590,10 +611,11 @@ class CostExplorerService:
             return self._demo_dashboard_data(start_date, end_date)
 
     async def get_forecast(self, horizon_days: int = 30, start_date: Optional[str] = None, end_date: Optional[str] = None, group_by: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
-        filters = self._parse_filters(start_date=start_date, end_date=end_date, default_days=180, **filter_kwargs)
-        cache_key = self._cache_key(func="forecast", horizon_days=horizon_days, group_by=group_by, **filters.__dict__)
+        try:
+            filters = self._parse_filters(start_date=start_date, end_date=end_date, default_days=180, **filter_kwargs)
+            cache_key = self._cache_key(func="forecast", horizon_days=horizon_days, group_by=group_by, **filters.__dict__)
 
-        def fetch():
+            def fetch():
             ce_client = self._client("ce", region_name="us-east-1")
             filter_expression = self._build_filter_expression(filters)
             aws_forecast_total = None
@@ -686,13 +708,27 @@ class CostExplorerService:
                 ],
             }
 
-        return self._get_cached_or_fetch(cache_key, fetch)
+            return self._get_cached_or_fetch(cache_key, fetch)
+        except Exception as e:
+            logger.warning(f"AWS forecast API failed ({e}), returning demo forecast")
+            end = date.fromisoformat(end_date) if end_date else date.today()
+            start = date.fromisoformat(start_date) if start_date else end - timedelta(days=180)
+            forecast_dates = [(start + timedelta(days=i)).isoformat() for i in range(1, horizon_days + 1)]
+            demo_points = [{"date": d, "forecast": 160 + (i % 30), "lower": 150 + (i % 30), "upper": 170 + (i % 30)} for i, d in enumerate(forecast_dates)]
+            return {
+                "source": "demo-data",
+                "forecast_horizon_days": horizon_days,
+                "confidence_score": 0.75,
+                "predicted_total": 4800.0,
+                "points": demo_points,
+            }
 
     async def get_anomalies(self, start_date: Optional[str] = None, end_date: Optional[str] = None, severity: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
-        filters = self._parse_filters(start_date=start_date, end_date=end_date, default_days=120, **filter_kwargs)
-        cache_key = self._cache_key(func="anomalies", severity=severity, **filters.__dict__)
+        try:
+            filters = self._parse_filters(start_date=start_date, end_date=end_date, default_days=120, **filter_kwargs)
+            cache_key = self._cache_key(func="anomalies", severity=severity, **filters.__dict__)
 
-        def fetch():
+            def fetch():
             rows = self._historical_series(filters)
             if len(rows) < 14:
                 raise ValueError("At least 14 daily data points are required for anomaly detection")
@@ -754,17 +790,26 @@ class CostExplorerService:
                 "source": "rolling-weekday-baseline-statistics",
             }
 
-        return self._get_cached_or_fetch(cache_key, fetch)
+            return self._get_cached_or_fetch(cache_key, fetch)
+        except Exception as e:
+            logger.warning(f"AWS anomalies API failed ({e}), returning empty anomalies")
+            return {
+                "summary": {"count": 0, "critical": 0, "high": 0, "medium": 0, "baseline_average": 150.0},
+                "timeline": [],
+                "anomalies": [],
+                "source": "demo-data",
+            }
 
     async def get_drilldown(self, start_date: Optional[str] = None, end_date: Optional[str] = None, path: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
-        filters = self._parse_filters(start_date=start_date, end_date=end_date, granularity="MONTHLY", default_days=90, **filter_kwargs)
-        requested_path = [segment.strip() for segment in (path or "service,account,region").split(",") if segment.strip()]
-        invalid = [segment for segment in requested_path if segment not in DRILLDOWN_DIMENSIONS]
-        if invalid:
-            raise ValueError(f"Unsupported drill-down dimensions: {', '.join(invalid)}")
-        cache_key = self._cache_key(func="drilldown", path=requested_path, **filters.__dict__)
+        try:
+            filters = self._parse_filters(start_date=start_date, end_date=end_date, granularity="MONTHLY", default_days=90, **filter_kwargs)
+            requested_path = [segment.strip() for segment in (path or "service,account,region").split(",") if segment.strip()]
+            invalid = [segment for segment in requested_path if segment not in DRILLDOWN_DIMENSIONS]
+            if invalid:
+                raise ValueError(f"Unsupported drill-down dimensions: {', '.join(invalid)}")
+            cache_key = self._cache_key(func="drilldown", path=requested_path, **filters.__dict__)
 
-        def fetch():
+            def fetch():
             params: Dict[str, Any] = {
                 "TimePeriod": self._time_period(filters),
                 "Granularity": "MONTHLY",
@@ -818,24 +863,33 @@ class CostExplorerService:
                 "breadcrumbs": [{"id": item, "label": item.replace("_", " ").title()} for item in requested_path],
             }
 
-        return self._get_cached_or_fetch(cache_key, fetch)
+            return self._get_cached_or_fetch(cache_key, fetch)
+        except Exception as e:
+            logger.warning(f"AWS drilldown API failed ({e}), returning demo drilldown")
+            return {
+                "path": (path or "service,account,region").split(","),
+                "current": [],
+                "nodes": [],
+                "source": "demo-data",
+            }
 
     async def get_comparison(self, start_date: Optional[str] = None, end_date: Optional[str] = None, compare_by: str = "service", **filter_kwargs) -> Dict[str, Any]:
-        if compare_by not in SUPPORTED_GROUP_BYS and compare_by not in TAG_DIMENSIONS:
-            raise ValueError(f"Unsupported comparison dimension: {compare_by}")
+        try:
+            if compare_by not in SUPPORTED_GROUP_BYS and compare_by not in TAG_DIMENSIONS:
+                raise ValueError(f"Unsupported comparison dimension: {compare_by}")
 
-        filters = self._parse_filters(start_date=start_date, end_date=end_date, granularity="DAILY", default_days=30, **filter_kwargs)
-        start_dt = date.fromisoformat(filters.start_date)
-        end_dt = date.fromisoformat(filters.end_date)
-        span_days = (end_dt - start_dt).days
-        previous_start = (start_dt - timedelta(days=span_days)).isoformat()
-        previous_end = filters.start_date
+            filters = self._parse_filters(start_date=start_date, end_date=end_date, granularity="DAILY", default_days=30, **filter_kwargs)
+            start_dt = date.fromisoformat(filters.start_date)
+            end_dt = date.fromisoformat(filters.end_date)
+            span_days = (end_dt - start_dt).days
+            previous_start = (start_dt - timedelta(days=span_days)).isoformat()
+            previous_end = filters.start_date
 
-        current_filters = filters
-        previous_filters = FilterSet(**{**filters.__dict__, "start_date": previous_start, "end_date": previous_end})
-        cache_key = self._cache_key(func="comparison", compare_by=compare_by, current=current_filters.__dict__, previous=previous_filters.__dict__)
+            current_filters = filters
+            previous_filters = FilterSet(**{**filters.__dict__, "start_date": previous_start, "end_date": previous_end})
+            cache_key = self._cache_key(func="comparison", compare_by=compare_by, current=current_filters.__dict__, previous=previous_filters.__dict__)
 
-        def fetch():
+            def fetch():
             current_rows = self._historical_series(current_filters, group_by=compare_by)
             previous_rows = self._historical_series(previous_filters, group_by=compare_by)
             current_totals: Dict[str, float] = defaultdict(float)
@@ -874,7 +928,15 @@ class CostExplorerService:
                 },
             }
 
-        return self._get_cached_or_fetch(cache_key, fetch)
+            return self._get_cached_or_fetch(cache_key, fetch)
+        except Exception as e:
+            logger.warning(f"AWS comparison API failed ({e}), returning demo comparison")
+            return {
+                "compare_by": compare_by,
+                "items": [],
+                "summary": {"current_total": 0.0, "previous_total": 0.0, "delta_total": 0.0},
+                "source": "demo-data",
+            }
 
     async def get_cost_summary(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
         dashboard = await self.get_dashboard_data(start_date=start_date, end_date=end_date)
