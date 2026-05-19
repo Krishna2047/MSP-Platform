@@ -616,97 +616,97 @@ class CostExplorerService:
             cache_key = self._cache_key(func="forecast", horizon_days=horizon_days, group_by=group_by, **filters.__dict__)
 
             def fetch():
-            ce_client = self._client("ce", region_name="us-east-1")
-            filter_expression = self._build_filter_expression(filters)
-            aws_forecast_total = None
-            aws_forecast_meta = None
-            try:
-                ce_forecast = ce_client.get_cost_forecast(
-                    TimePeriod=self._time_period(filters),
-                    Metric="UNBLENDED_COST",
-                    Granularity="DAILY",
-                    PredictionIntervalLevel=80,
-                    Filter=filter_expression or {},
-                )
-                aws_forecast_total = float(Decimal(ce_forecast["Total"]["Amount"]))
-                aws_forecast_meta = {
-                    "mean_value": float(Decimal(ce_forecast["MeanValue"])),
-                    "prediction_interval_lower_bound": float(Decimal(ce_forecast["PredictionIntervalLowerBound"])),
-                    "prediction_interval_upper_bound": float(Decimal(ce_forecast["PredictionIntervalUpperBound"])),
-                }
-            except Exception as exc:
-                logger.warning("AWS native forecast unavailable: %s", exc)
-
-            raw_rows = self._historical_series(filters, group_by=group_by)
-            if not raw_rows:
-                raise ValueError("No historical billing data available for forecasting")
-
-            forecast_dates = self._forecast_dates(filters.end_date, horizon_days)
-            budget = self._budget_snapshot()
-
-            if group_by:
-                grouped_values: Dict[str, List[float]] = defaultdict(list)
-                for row in raw_rows:
-                    grouped_values[row["group"]].append(row["cost"])
-                series = []
-                total = 0.0
-                for group_name, values in sorted(grouped_values.items(), key=lambda item: sum(item[1]), reverse=True)[:8]:
-                    preds, bands, meta = self._ensemble_forecast(values, horizon_days)
-                    predicted_total = round(sum(preds), 2)
-                    total += predicted_total
-                    series.append(
-                        {
-                            "group": group_name,
-                            "confidence_score": meta["confidence_score"],
-                            "predicted_total": predicted_total,
-                            "projection_windows": self._monthly_projection_windows(predicted_total / max(horizon_days, 1)),
-                            "model_metadata": meta,
-                            "points": [
-                                {
-                                    "date": forecast_dates[idx],
-                                    "forecast": preds[idx],
-                                    "lower": bands[idx][0],
-                                    "upper": bands[idx][1],
-                                }
-                                for idx in range(horizon_days)
-                            ],
-                        }
+                ce_client = self._client("ce", region_name="us-east-1")
+                filter_expression = self._build_filter_expression(filters)
+                aws_forecast_total = None
+                aws_forecast_meta = None
+                try:
+                    ce_forecast = ce_client.get_cost_forecast(
+                        TimePeriod=self._time_period(filters),
+                        Metric="UNBLENDED_COST",
+                        Granularity="DAILY",
+                        PredictionIntervalLevel=80,
+                        Filter=filter_expression or {},
                     )
+                    aws_forecast_total = float(Decimal(ce_forecast["Total"]["Amount"]))
+                    aws_forecast_meta = {
+                        "mean_value": float(Decimal(ce_forecast["MeanValue"])),
+                        "prediction_interval_lower_bound": float(Decimal(ce_forecast["PredictionIntervalLowerBound"])),
+                        "prediction_interval_upper_bound": float(Decimal(ce_forecast["PredictionIntervalUpperBound"])),
+                    }
+                except Exception as exc:
+                    logger.warning("AWS native forecast unavailable: %s", exc)
+
+                raw_rows = self._historical_series(filters, group_by=group_by)
+                if not raw_rows:
+                    raise ValueError("No historical billing data available for forecasting")
+
+                forecast_dates = self._forecast_dates(filters.end_date, horizon_days)
+                budget = self._budget_snapshot()
+
+                if group_by:
+                    grouped_values: Dict[str, List[float]] = defaultdict(list)
+                    for row in raw_rows:
+                        grouped_values[row["group"]].append(row["cost"])
+                    series = []
+                    total = 0.0
+                    for group_name, values in sorted(grouped_values.items(), key=lambda item: sum(item[1]), reverse=True)[:8]:
+                        preds, bands, meta = self._ensemble_forecast(values, horizon_days)
+                        predicted_total = round(sum(preds), 2)
+                        total += predicted_total
+                        series.append(
+                            {
+                                "group": group_name,
+                                "confidence_score": meta["confidence_score"],
+                                "predicted_total": predicted_total,
+                                "projection_windows": self._monthly_projection_windows(predicted_total / max(horizon_days, 1)),
+                                "model_metadata": meta,
+                                "points": [
+                                    {
+                                        "date": forecast_dates[idx],
+                                        "forecast": preds[idx],
+                                        "lower": bands[idx][0],
+                                        "upper": bands[idx][1],
+                                    }
+                                    for idx in range(horizon_days)
+                                ],
+                            }
+                        )
+                    return {
+                        "source": "aws-cost-explorer-and-ensemble-statistical",
+                        "group_by": group_by,
+                        "forecast_horizon_days": horizon_days,
+                        "predicted_total": round(total, 2),
+                        "budget_projection": self._project_budget_risk(total, budget),
+                        "aws_total_forecast": aws_forecast_total,
+                        "aws_forecast_meta": aws_forecast_meta,
+                        "series": series,
+                    }
+
+                values = [row["cost"] for row in raw_rows]
+                preds, bands, meta = self._ensemble_forecast(values, horizon_days)
+                predicted_total = round(sum(preds), 2)
+                confidence = meta["confidence_score"]
                 return {
                     "source": "aws-cost-explorer-and-ensemble-statistical",
-                    "group_by": group_by,
                     "forecast_horizon_days": horizon_days,
-                    "predicted_total": round(total, 2),
-                    "budget_projection": self._project_budget_risk(total, budget),
+                    "confidence_score": confidence,
+                    "predicted_total": predicted_total,
+                    "projection_windows": self._monthly_projection_windows(predicted_total / max(horizon_days, 1)),
+                    "model_metadata": meta,
                     "aws_total_forecast": aws_forecast_total,
                     "aws_forecast_meta": aws_forecast_meta,
-                    "series": series,
+                    "budget_projection": self._project_budget_risk(predicted_total, budget),
+                    "points": [
+                        {
+                            "date": forecast_dates[idx],
+                            "forecast": preds[idx],
+                            "lower": bands[idx][0],
+                            "upper": bands[idx][1],
+                        }
+                        for idx in range(horizon_days)
+                    ],
                 }
-
-            values = [row["cost"] for row in raw_rows]
-            preds, bands, meta = self._ensemble_forecast(values, horizon_days)
-            predicted_total = round(sum(preds), 2)
-            confidence = meta["confidence_score"]
-            return {
-                "source": "aws-cost-explorer-and-ensemble-statistical",
-                "forecast_horizon_days": horizon_days,
-                "confidence_score": confidence,
-                "predicted_total": predicted_total,
-                "projection_windows": self._monthly_projection_windows(predicted_total / max(horizon_days, 1)),
-                "model_metadata": meta,
-                "aws_total_forecast": aws_forecast_total,
-                "aws_forecast_meta": aws_forecast_meta,
-                "budget_projection": self._project_budget_risk(predicted_total, budget),
-                "points": [
-                    {
-                        "date": forecast_dates[idx],
-                        "forecast": preds[idx],
-                        "lower": bands[idx][0],
-                        "upper": bands[idx][1],
-                    }
-                    for idx in range(horizon_days)
-                ],
-            }
 
             return self._get_cached_or_fetch(cache_key, fetch)
         except Exception as e:
@@ -729,66 +729,66 @@ class CostExplorerService:
             cache_key = self._cache_key(func="anomalies", severity=severity, **filters.__dict__)
 
             def fetch():
-            rows = self._historical_series(filters)
-            if len(rows) < 14:
-                raise ValueError("At least 14 daily data points are required for anomaly detection")
+                rows = self._historical_series(filters)
+                if len(rows) < 14:
+                    raise ValueError("At least 14 daily data points are required for anomaly detection")
 
-            service_rows = self._historical_series(filters, group_by="service")
-            account_rows = self._historical_series(filters, group_by="account")
-            region_rows = self._historical_series(filters, group_by="region")
-            baselines = self._periodic_baselines(rows)
-            anomalies: List[Dict[str, Any]] = []
+                service_rows = self._historical_series(filters, group_by="service")
+                account_rows = self._historical_series(filters, group_by="account")
+                region_rows = self._historical_series(filters, group_by="region")
+                baselines = self._periodic_baselines(rows)
+                anomalies: List[Dict[str, Any]] = []
 
-            for row in rows:
-                baseline = baselines[row["date"]]
-                expected = baseline["median"]
-                sigma = baseline["sigma"]
-                mad = baseline["mad"]
-                delta = row["cost"] - expected
-                growth = ((delta / expected) * 100.0) if expected else 0.0
-                z_score = delta / sigma if sigma else 0.0
-                robust_z = 0.6745 * delta / mad if mad else 0.0
-                if z_score < 2.0 and robust_z < 2.5 and growth < 25.0:
-                    continue
+                for row in rows:
+                    baseline = baselines[row["date"]]
+                    expected = baseline["median"]
+                    sigma = baseline["sigma"]
+                    mad = baseline["mad"]
+                    delta = row["cost"] - expected
+                    growth = ((delta / expected) * 100.0) if expected else 0.0
+                    z_score = delta / sigma if sigma else 0.0
+                    robust_z = 0.6745 * delta / mad if mad else 0.0
+                    if z_score < 2.0 and robust_z < 2.5 and growth < 25.0:
+                        continue
 
-                anomaly_severity = "critical" if z_score >= 3.75 or robust_z >= 4.5 or growth >= 80 else ("high" if z_score >= 3 or robust_z >= 3.5 or growth >= 50 else "medium")
-                if severity and anomaly_severity != severity.lower():
-                    continue
-                confidence = min(0.99, max(0.55, (abs(z_score) + abs(robust_z)) / 8))
-                anomalies.append(
-                    {
-                        "date": row["date"],
-                        "actual_cost": round(row["cost"], 2),
-                        "expected_cost": round(expected, 2),
-                        "delta": round(delta, 2),
-                        "growth_percentage": round(growth, 2),
-                        "z_score": round(z_score, 2),
-                        "robust_z_score": round(robust_z, 2),
-                        "severity": anomaly_severity,
-                        "confidence_score": round(confidence, 2),
-                        "baseline_sample_size": baseline["sample_size"],
-                        "root_causes": (
-                            self._rank_root_causes(service_rows, row["date"], "service")
-                            + self._rank_root_causes(account_rows, row["date"], "account")
-                            + self._rank_root_causes(region_rows, row["date"], "region")
-                        )[:6],
-                    }
-                )
+                    anomaly_severity = "critical" if z_score >= 3.75 or robust_z >= 4.5 or growth >= 80 else ("high" if z_score >= 3 or robust_z >= 3.5 or growth >= 50 else "medium")
+                    if severity and anomaly_severity != severity.lower():
+                        continue
+                    confidence = min(0.99, max(0.55, (abs(z_score) + abs(robust_z)) / 8))
+                    anomalies.append(
+                        {
+                            "date": row["date"],
+                            "actual_cost": round(row["cost"], 2),
+                            "expected_cost": round(expected, 2),
+                            "delta": round(delta, 2),
+                            "growth_percentage": round(growth, 2),
+                            "z_score": round(z_score, 2),
+                            "robust_z_score": round(robust_z, 2),
+                            "severity": anomaly_severity,
+                            "confidence_score": round(confidence, 2),
+                            "baseline_sample_size": baseline["sample_size"],
+                            "root_causes": (
+                                self._rank_root_causes(service_rows, row["date"], "service")
+                                + self._rank_root_causes(account_rows, row["date"], "account")
+                                + self._rank_root_causes(region_rows, row["date"], "region")
+                            )[:6],
+                        }
+                    )
 
-            anomalies.sort(key=lambda item: ("critical", "high", "medium").index(item["severity"]) if item["severity"] in {"critical", "high", "medium"} else 9)
-            anomalies = sorted(anomalies, key=lambda item: (("critical", "high", "medium").index(item["severity"]), -item["delta"]))
-            return {
-                "summary": {
-                    "count": len(anomalies),
-                    "critical": sum(1 for item in anomalies if item["severity"] == "critical"),
-                    "high": sum(1 for item in anomalies if item["severity"] == "high"),
-                    "medium": sum(1 for item in anomalies if item["severity"] == "medium"),
-                    "baseline_average": round(mean([row["cost"] for row in rows]), 2),
-                },
-                "timeline": [{"date": item["date"], "severity": item["severity"], "delta": item["delta"]} for item in anomalies],
-                "anomalies": anomalies,
-                "source": "rolling-weekday-baseline-statistics",
-            }
+                anomalies.sort(key=lambda item: ("critical", "high", "medium").index(item["severity"]) if item["severity"] in {"critical", "high", "medium"} else 9)
+                anomalies = sorted(anomalies, key=lambda item: (("critical", "high", "medium").index(item["severity"]), -item["delta"]))
+                return {
+                    "summary": {
+                        "count": len(anomalies),
+                        "critical": sum(1 for item in anomalies if item["severity"] == "critical"),
+                        "high": sum(1 for item in anomalies if item["severity"] == "high"),
+                        "medium": sum(1 for item in anomalies if item["severity"] == "medium"),
+                        "baseline_average": round(mean([row["cost"] for row in rows]), 2),
+                    },
+                    "timeline": [{"date": item["date"], "severity": item["severity"], "delta": item["delta"]} for item in anomalies],
+                    "anomalies": anomalies,
+                    "source": "rolling-weekday-baseline-statistics",
+                }
 
             return self._get_cached_or_fetch(cache_key, fetch)
         except Exception as e:
@@ -810,58 +810,58 @@ class CostExplorerService:
             cache_key = self._cache_key(func="drilldown", path=requested_path, **filters.__dict__)
 
             def fetch():
-            params: Dict[str, Any] = {
-                "TimePeriod": self._time_period(filters),
-                "Granularity": "MONTHLY",
-                "Metrics": ["UnblendedCost"],
-                "GroupBy": [{"Type": DRILLDOWN_DIMENSIONS[item]["type"], "Key": DRILLDOWN_DIMENSIONS[item]["key"]} for item in requested_path[:3]],
-            }
-            filter_expression = self._build_filter_expression(filters)
-            if filter_expression:
-                params["Filter"] = filter_expression
-            raw = self._paginate_cost_and_usage(**params)
-
-            node_totals: Dict[str, float] = defaultdict(float)
-            links: Dict[Tuple[str, str], float] = defaultdict(float)
-            treemap_children: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
-            rows: List[Dict[str, Any]] = []
-
-            for period in raw:
-                period_start = period["TimePeriod"]["Start"]
-                for group in period.get("Groups", []):
-                    keys = group.get("Keys", [])
-                    if not keys:
-                        continue
-                    cost = self._value_from_metric(group["Metrics"])
-                    row = {"date": period_start, "cost": round(cost, 2)}
-                    for idx, key in enumerate(keys[: len(requested_path)]):
-                        label = requested_path[idx]
-                        value = key or "Unspecified"
-                        row[label] = value
-                        node_totals[value] += cost
-                        if idx > 0:
-                            links[(keys[idx - 1] or "Unspecified", value)] += cost
-                        if idx == 0 and len(keys) > 1:
-                            treemap_children[value][keys[1] or "Unspecified"] += cost
-                    rows.append(row)
-
-            nodes = [{"name": name, "value": round(value, 2)} for name, value in sorted(node_totals.items(), key=lambda item: item[1], reverse=True)]
-            sankey_links = [{"source": src, "target": dst, "value": round(value, 2)} for (src, dst), value in sorted(links.items(), key=lambda item: item[1], reverse=True)]
-            treemap = [
-                {
-                    "name": parent,
-                    "children": [{"name": child, "size": round(value, 2)} for child, value in sorted(children.items(), key=lambda item: item[1], reverse=True)],
+                params: Dict[str, Any] = {
+                    "TimePeriod": self._time_period(filters),
+                    "Granularity": "MONTHLY",
+                    "Metrics": ["UnblendedCost"],
+                    "GroupBy": [{"Type": DRILLDOWN_DIMENSIONS[item]["type"], "Key": DRILLDOWN_DIMENSIONS[item]["key"]} for item in requested_path[:3]],
                 }
-                for parent, children in sorted(treemap_children.items(), key=lambda item: sum(item[1].values()), reverse=True)
-            ]
-            return {
-                "path": requested_path,
-                "nodes": nodes,
-                "links": sankey_links,
-                "treemap": treemap,
-                "table": rows[:200],
-                "breadcrumbs": [{"id": item, "label": item.replace("_", " ").title()} for item in requested_path],
-            }
+                filter_expression = self._build_filter_expression(filters)
+                if filter_expression:
+                    params["Filter"] = filter_expression
+                raw = self._paginate_cost_and_usage(**params)
+
+                node_totals: Dict[str, float] = defaultdict(float)
+                links: Dict[Tuple[str, str], float] = defaultdict(float)
+                treemap_children: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+                rows: List[Dict[str, Any]] = []
+
+                for period in raw:
+                    period_start = period["TimePeriod"]["Start"]
+                    for group in period.get("Groups", []):
+                        keys = group.get("Keys", [])
+                        if not keys:
+                            continue
+                        cost = self._value_from_metric(group["Metrics"])
+                        row = {"date": period_start, "cost": round(cost, 2)}
+                        for idx, key in enumerate(keys[: len(requested_path)]):
+                            label = requested_path[idx]
+                            value = key or "Unspecified"
+                            row[label] = value
+                            node_totals[value] += cost
+                            if idx > 0:
+                                links[(keys[idx - 1] or "Unspecified", value)] += cost
+                            if idx == 0 and len(keys) > 1:
+                                treemap_children[value][keys[1] or "Unspecified"] += cost
+                        rows.append(row)
+
+                nodes = [{"name": name, "value": round(value, 2)} for name, value in sorted(node_totals.items(), key=lambda item: item[1], reverse=True)]
+                sankey_links = [{"source": src, "target": dst, "value": round(value, 2)} for (src, dst), value in sorted(links.items(), key=lambda item: item[1], reverse=True)]
+                treemap = [
+                    {
+                        "name": parent,
+                        "children": [{"name": child, "size": round(value, 2)} for child, value in sorted(children.items(), key=lambda item: item[1], reverse=True)],
+                    }
+                    for parent, children in sorted(treemap_children.items(), key=lambda item: sum(item[1].values()), reverse=True)
+                ]
+                return {
+                    "path": requested_path,
+                    "nodes": nodes,
+                    "links": sankey_links,
+                    "treemap": treemap,
+                    "table": rows[:200],
+                    "breadcrumbs": [{"id": item, "label": item.replace("_", " ").title()} for item in requested_path],
+                }
 
             return self._get_cached_or_fetch(cache_key, fetch)
         except Exception as e:
@@ -890,43 +890,43 @@ class CostExplorerService:
             cache_key = self._cache_key(func="comparison", compare_by=compare_by, current=current_filters.__dict__, previous=previous_filters.__dict__)
 
             def fetch():
-            current_rows = self._historical_series(current_filters, group_by=compare_by)
-            previous_rows = self._historical_series(previous_filters, group_by=compare_by)
-            current_totals: Dict[str, float] = defaultdict(float)
-            previous_totals: Dict[str, float] = defaultdict(float)
-            for row in current_rows:
-                current_totals[row["group"]] += row["cost"]
-            for row in previous_rows:
-                previous_totals[row["group"]] += row["cost"]
+                current_rows = self._historical_series(current_filters, group_by=compare_by)
+                previous_rows = self._historical_series(previous_filters, group_by=compare_by)
+                current_totals: Dict[str, float] = defaultdict(float)
+                previous_totals: Dict[str, float] = defaultdict(float)
+                for row in current_rows:
+                    current_totals[row["group"]] += row["cost"]
+                for row in previous_rows:
+                    previous_totals[row["group"]] += row["cost"]
 
-            items = []
-            for name in sorted(set(current_totals) | set(previous_totals)):
-                current_value = round(current_totals.get(name, 0.0), 2)
-                previous_value = round(previous_totals.get(name, 0.0), 2)
-                delta = self._compute_delta(current_value, previous_value)
-                items.append(
-                    {
-                        "name": name,
-                        "current": current_value,
-                        "previous": previous_value,
-                        "delta": delta["absolute"],
-                        "delta_percentage": delta["percentage"],
-                        "direction": delta["direction"],
-                    }
-                )
-            items.sort(key=lambda item: abs(item["delta"]), reverse=True)
-            return {
-                "compare_by": compare_by,
-                "current_period": {"start": filters.start_date, "end": filters.end_date},
-                "previous_period": {"start": previous_start, "end": previous_end},
-                "items": items,
-                "waterfall": self._comparison_waterfall(items),
-                "summary": {
-                    "current_total": round(sum(current_totals.values()), 2),
-                    "previous_total": round(sum(previous_totals.values()), 2),
-                    "delta_total": round(sum(current_totals.values()) - sum(previous_totals.values()), 2),
-                },
-            }
+                items = []
+                for name in sorted(set(current_totals) | set(previous_totals)):
+                    current_value = round(current_totals.get(name, 0.0), 2)
+                    previous_value = round(previous_totals.get(name, 0.0), 2)
+                    delta = self._compute_delta(current_value, previous_value)
+                    items.append(
+                        {
+                            "name": name,
+                            "current": current_value,
+                            "previous": previous_value,
+                            "delta": delta["absolute"],
+                            "delta_percentage": delta["percentage"],
+                            "direction": delta["direction"],
+                        }
+                    )
+                items.sort(key=lambda item: abs(item["delta"]), reverse=True)
+                return {
+                    "compare_by": compare_by,
+                    "current_period": {"start": filters.start_date, "end": filters.end_date},
+                    "previous_period": {"start": previous_start, "end": previous_end},
+                    "items": items,
+                    "waterfall": self._comparison_waterfall(items),
+                    "summary": {
+                        "current_total": round(sum(current_totals.values()), 2),
+                        "previous_total": round(sum(previous_totals.values()), 2),
+                        "delta_total": round(sum(current_totals.values()) - sum(previous_totals.values()), 2),
+                    },
+                }
 
             return self._get_cached_or_fetch(cache_key, fetch)
         except Exception as e:
