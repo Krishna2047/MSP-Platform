@@ -1,4 +1,4 @@
-# MSP Operations Automation — Powered by Amazon Bedrock AgentCore
+ # MSP Operations Automation — Powered by Amazon Bedrock AgentCore
 
 > **Note:** This is a sample application intended for demonstration purposes only. It is not intended for production use without further review and hardening.
 

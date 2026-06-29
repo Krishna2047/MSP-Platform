@@ -49,6 +49,10 @@ export interface Account {
   created_at?: string;
   /** True when the STS token is approaching expiry and should be refreshed. */
   needs_refresh?: boolean;
+  /** Last time the backend validated the account role and billing access. */
+  last_validated_at?: string;
+  /** Whether the current health view came from cached metadata or a live validation. */
+  health_source?: string;
   /** STS error details for pending/failed accounts. */
   sts_error?: string;
   /** General error details (e.g. missing role, wrong external ID). */
@@ -92,6 +96,7 @@ export interface SSEProgressEvent {
     tool_name?: string;
     status?: string;
     text?: string;
+    is_reasoning?: boolean;
     content?: string;
     chunk?: string;
     result?: ChatResponse;

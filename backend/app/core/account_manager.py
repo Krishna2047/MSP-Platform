@@ -369,11 +369,26 @@ class CrossAccountManager:
                                         "Effect": "Allow",
                                         "Action": [
                                             "securityhub:GetFindings",
+                                            "securityhub:ListFindings",
                                             "securityhub:BatchGetSecurityControls",
                                             "securityhub:GetEnabledStandards",
                                             "securityhub:DescribeStandards",
                                             "securityhub:DescribeStandardsControls",
+                                            "securityhub:ListSecurityControlDefinitions",
+                                            "securityhub:GetSecurityControlDefinition",
                                             "securityhub:BatchUpdateFindings"
+                                        ],
+                                        "Resource": "*"
+                                    },
+                                    {
+                                        "Sid": "ThreatAndAuditReadOnly",
+                                        "Effect": "Allow",
+                                        "Action": [
+                                            "guardduty:ListDetectors",
+                                            "guardduty:ListFindings",
+                                            "guardduty:GetFindings",
+                                            "inspector2:ListFindings",
+                                            "cloudtrail:LookupEvents"
                                         ],
                                         "Resource": "*"
                                     },
@@ -383,14 +398,58 @@ class CrossAccountManager:
                                         "Action": [
                                             "ce:GetCostAndUsage",
                                             "ce:GetCostForecast",
+                                            "ce:GetUsageForecast",
+                                            "ce:GetTags",
+                                            "ce:ListCostCategoryDefinitions",
                                             "ce:GetReservationUtilization",
+                                            "ce:GetReservationCoverage",
                                             "ce:GetSavingsPlansUtilization",
+                                            "ce:GetSavingsPlansCoverage",
                                             "ce:GetCostCategories",
                                             "ce:GetDimensionValues",
                                             "ce:GetRightsizingRecommendation",
                                             "ce:GetSavingsPlansPurchaseRecommendation",
                                             "ce:GetReservationPurchaseRecommendation",
-                                            "ce:GetAnomalies"
+                                            "ce:GetAnomalies",
+                                            "ce:GetAnomalyMonitors",
+                                            "ce:GetAnomalySubscriptions"
+                                        ],
+                                        "Resource": "*"
+                                    },
+                                    {
+                                        "Sid": "BudgetsAndBillingMetadata",
+                                        "Effect": "Allow",
+                                        "Action": [
+                                            "budgets:ViewBudget",
+                                            "budgets:DescribeBudgets",
+                                            "budgets:DescribeBudget",
+                                            "budgets:DescribeNotificationsForBudget",
+                                            "budgets:DescribeSubscribersForNotification",
+                                            "billing:GetBillingData",
+                                            "billing:ListBillingViews",
+                                            "aws-portal:ViewBilling",
+                                            "organizations:ListAccounts",
+                                            "organizations:DescribeOrganization",
+                                            "organizations:ListTagsForResource"
+                                        ],
+                                        "Resource": "*"
+                                    },
+                                    {
+                                        "Sid": "InfrastructureReadOnly",
+                                        "Effect": "Allow",
+                                        "Action": [
+                                            "ec2:DescribeInstances",
+                                            "ec2:DescribeInstanceStatus",
+                                            "ec2:DescribeRegions",
+                                            "ec2:DescribeAvailabilityZones",
+                                            "rds:DescribeDBInstances",
+                                            "ecs:ListClusters",
+                                            "ecs:ListServices",
+                                            "ecs:DescribeServices",
+                                            "ecs:DescribeTasks",
+                                            "elasticloadbalancing:DescribeLoadBalancers",
+                                            "elasticloadbalancing:DescribeTargetGroups",
+                                            "elasticloadbalancing:DescribeTargetHealth"
                                         ],
                                         "Resource": "*"
                                     },
@@ -513,11 +572,14 @@ class CrossAccountManager:
                     f"# Create cross-account role with MSP principal",
                     f"aws iam create-role --role-name {role_name} --assume-role-policy-document '{trust_policy_json}' --description 'Cross-account access for MSP monitoring'",
                     f"",
-                    f"# Attach least-privilege managed policies for monitoring",
+                    f"# Attach supporting managed policies for monitoring",
                     f"aws iam attach-role-policy --role-name {role_name} --policy-arn arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess",
                     f"aws iam attach-role-policy --role-name {role_name} --policy-arn arn:aws:iam::aws:policy/AWSSecurityHubReadOnlyAccess",
-                    f"aws iam attach-role-policy --role-name {role_name} --policy-arn arn:aws:iam::aws:policy/AWSCostAndUsageReportAutomationPolicy",
                     f"aws iam attach-role-policy --role-name {role_name} --policy-arn arn:aws:iam::aws:policy/AWSSupportAccess",
+                    f"",
+                    f"# IMPORTANT: apply the inline CloudFormation policy from the platform setup output",
+                    f"# or create the equivalent inline billing policy with ce/budgets/billing/organizations read access.",
+                    f"# Managed policies alone are not enough for this platform's billing filters, tags, forecast, and report features.",
                     f"",
                     f"# For API Gateway remediation, create inline policy (optional - only if remediation needed)",
                     f"# aws iam put-role-policy --role-name {role_name} --policy-name APIGatewayRemediation --policy-document file://apigateway-policy.json",

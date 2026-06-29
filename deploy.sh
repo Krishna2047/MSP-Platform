@@ -13,6 +13,7 @@ NC='\033[0m'
 # Parse arguments
 EMAIL=""
 REGION="us-east-1"
+CDK_BOOTSTRAP_QUALIFIER="${CDK_BOOTSTRAP_QUALIFIER:-msp2026}"
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -40,7 +41,9 @@ fi
 # Load environment variables from backend/.env
 if [ -f "backend/.env" ]; then
   echo "Loading configuration from backend/.env..."
-  export $(grep -v '^#' backend/.env | xargs)
+  set -a
+  . backend/.env
+  set +a
   echo "✓ Configuration loaded"
 else
   echo -e "${RED}Error: backend/.env not found${NC}"
@@ -48,7 +51,7 @@ else
   echo ""
   echo "Required variables:"
   echo "  - AWS_REGION"
-  echo "  - BEDROCK_MODEL_ID"
+  echo "  - MODEL"
   echo "  - YOUTRACK_URL"
   echo "  - YOUTRACK_TOKEN"
   echo "  - YOUTRACK_PROJECT_ID"
@@ -61,6 +64,7 @@ echo -e "${GREEN}╚════════════════════
 echo ""
 echo "Email: $EMAIL"
 echo "Region: $REGION"
+echo "CDK bootstrap qualifier: $CDK_BOOTSTRAP_QUALIFIER"
 echo ""
 
 # Tee all output (stdout + stderr) to a timestamped log file
@@ -117,6 +121,33 @@ get_cli_managed_policies() {
     # Unknown principal type - return empty
     echo ""
   fi
+}
+
+run_frontend_npm() {
+  # In bash/WSL we always prefer a native Linux npm binary. Invoking the
+  # Windows npm.cmd shim from bash is fragile and can break on paths/spaces.
+  if command -v npm >/dev/null 2>&1; then
+    npm "$@"
+    return
+  fi
+
+  # Fallback for environments where only the Windows shim is available.
+  if command -v npm.cmd >/dev/null 2>&1; then
+    npm.cmd "$@"
+    return
+  fi
+
+  echo -e "${RED}Error: npm is not installed or not available in PATH${NC}"
+  exit 1
+}
+
+# Helper function: Resolve an AgentCore runtime ARN by runtime name.
+# Avoid parsing wrapped CLI status output, which can truncate ARNs in terminals/logs.
+resolve_runtime_arn_by_name() {
+  local runtime_name=$1
+  aws bedrock-agentcore-control list-agent-runtimes \
+    --region "$REGION" \
+    --output json | jq -r --arg name "$runtime_name" '.agentRuntimes[] | select(.agentRuntimeName == $name) | .agentRuntimeArn' | head -1
 }
 
 # Step 1: Prerequisites validation
@@ -450,7 +481,10 @@ echo ""
 # After Step 5 CDK deployment completes with real outputs
 if [ ! -d "frontend/dist" ]; then
   echo "Pre-building frontend for CDK asset bundling (dummy build, will rebuild in Step 11.5)..."
-  cd frontend && npm install && npx vite build && cd "$SCRIPT_DIR"
+  cd frontend
+  run_frontend_npm install
+  run_frontend_npm run build
+  cd "$SCRIPT_DIR"
   echo "✓ Frontend pre-built (will rebuild with real Cognito credentials in Step 11.5)"
 fi
 
@@ -460,6 +494,23 @@ echo ""
 echo "CDK will read SupervisorRuntimeARN from outputs.json"
 echo "ECS task definition will be created with correct ARN from start"
 echo ""
+
+# If a previous failed deployment left stale outputs.json but the stacks no longer
+# exist, clear the file so a true scratch deployment does not reuse dead values.
+if [ -f "infrastructure/cdk/outputs.json" ]; then
+  STACKS_PRESENT=0
+  for STACK_NAME in MSPAssistantAgentCoreStack MSPAssistantBackendStack MSPAssistantFrontendStack; do
+    if aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" >/dev/null 2>&1; then
+      STACKS_PRESENT=1
+      break
+    fi
+  done
+  if [ "$STACKS_PRESENT" -eq 0 ]; then
+    echo "  No existing CDK stacks found - clearing stale outputs.json for fresh deployment"
+    echo '{}' > infrastructure/cdk/outputs.json
+    unset FRONTEND_URL || true
+  fi
+fi
 
 # On redeployments, export FRONTEND_URL from previous outputs so CDK bakes the CloudFront
 # URL into API Gateway CORS headers instead of falling back to localhost.
@@ -476,18 +527,20 @@ cd infrastructure/cdk
 # Install dependencies
 pip install -r requirements.txt
 
-# Bootstrap if needed
-cdk bootstrap "aws://$ACCOUNT_ID/$REGION"
+# Bootstrap if needed. Use the same qualifier as infrastructure/cdk/app.py so
+# deploy does not fall back to the default hnb659fds bootstrap bucket.
+cdk bootstrap "aws://$ACCOUNT_ID/$REGION" --qualifier "$CDK_BOOTSTRAP_QUALIFIER"
 
 # Get ALB DNS from previous outputs if this is a redeploy (for SSE streaming CloudFront behavior).
 # On a fresh deploy outputs.json doesn't exist yet, so this will be empty — FrontendStack
 # handles alb_dns="" gracefully by skipping the ALB origin. We add it in a second pass below.
-ALB_DNS_FOR_CDK=$(jq -r '.MSPAssistantBackendStack.ALBEndpoint // empty' infrastructure/cdk/outputs.json 2>/dev/null || true)
+ALB_DNS_FOR_CDK=$(jq -r '.MSPAssistantBackendStack.ALBEndpoint // empty' outputs.json 2>/dev/null || true)
 
 # Deploy all stacks — pass Supervisor ARN and ALB DNS via context
 cdk deploy --all --require-approval never --outputs-file outputs.json \
   --context region="$REGION" \
   --context account="$ACCOUNT_ID" \
+  --context bootstrap_qualifier="$CDK_BOOTSTRAP_QUALIFIER" \
   --context supervisor_runtime_arn="$SUPERVISOR_ARN" \
   --context alb_dns="${ALB_DNS_FOR_CDK}"
 
@@ -497,9 +550,10 @@ cdk deploy --all --require-approval never --outputs-file outputs.json \
 ALB_DNS_FROM_NEW_OUTPUTS=$(jq -r '.MSPAssistantBackendStack.ALBEndpoint // empty' outputs.json 2>/dev/null || true)
 if [ -n "$ALB_DNS_FROM_NEW_OUTPUTS" ] && [ "$ALB_DNS_FROM_NEW_OUTPUTS" != "$ALB_DNS_FOR_CDK" ]; then
   echo "  Updating FrontendStack with ALB SSE origin ($ALB_DNS_FROM_NEW_OUTPUTS)..."
-  cdk deploy MSPAssistantFrontendStack --require-approval never \
+  cdk deploy MSPAssistantFrontendStack --exclusively --require-approval never \
     --context region="$REGION" \
     --context account="$ACCOUNT_ID" \
+    --context bootstrap_qualifier="$CDK_BOOTSTRAP_QUALIFIER" \
     --context alb_dns="$ALB_DNS_FROM_NEW_OUTPUTS"
   echo "  ✓ FrontendStack updated with ALB SSE origin"
 fi
@@ -566,6 +620,33 @@ if [ -f "backend/.env" ]; then
   echo "  GATEWAY_URL: $GATEWAY_URL_FROM_CDK"
 fi
 
+echo ""
+echo "Verifying Cognito user pool readiness after CDK deployment..."
+USER_POOL_ID_PREFLIGHT=$(jq -r '.MSPAssistantBackendStack.CognitoUserPoolId // empty' infrastructure/cdk/outputs.json)
+if [ -z "$USER_POOL_ID_PREFLIGHT" ] || [ "$USER_POOL_ID_PREFLIGHT" = "null" ]; then
+  echo -e "${RED}Error: Cognito user pool ID missing from CDK outputs${NC}"
+  exit 1
+fi
+
+COGNITO_POOL_READY=false
+for attempt in 1 2 3 4 5 6 7 8; do
+  if aws cognito-idp describe-user-pool \
+    --user-pool-id "$USER_POOL_ID_PREFLIGHT" \
+    --region "$REGION" >/dev/null 2>&1; then
+    COGNITO_POOL_READY=true
+    break
+  fi
+  echo "  Cognito pool $USER_POOL_ID_PREFLIGHT not reachable yet (attempt $attempt/8), waiting 20s..."
+  sleep 20
+done
+
+if [ "$COGNITO_POOL_READY" != true ]; then
+  echo -e "${RED}Error: Cognito user pool $USER_POOL_ID_PREFLIGHT is not reachable after CDK deployment${NC}"
+  echo "  This indicates broken Cognito infrastructure state. Stopping before later deployment steps."
+  exit 1
+fi
+echo "âœ“ Cognito user pool is reachable"
+
 # Step 5b: Create AgentCore OAuth credential provider for Gateway→MCP auth
 echo ""
 echo -e "${YELLOW}[5b/14] Creating OAuth credential provider (Gateway→MCP)...${NC}"
@@ -580,18 +661,6 @@ if [ -z "$M2M_CLIENT_ID" ] || [ "$M2M_CLIENT_ID" = "null" ]; then
   exit 1
 fi
 
-# Retrieve M2M client secret via AWS CLI (CDK can't output secrets)
-M2M_CLIENT_SECRET=$(aws cognito-idp describe-user-pool-client \
-  --user-pool-id "$USER_POOL_ID_FOR_M2M" \
-  --client-id "$M2M_CLIENT_ID" \
-  --region "$REGION" \
-  --query 'UserPoolClient.ClientSecret' --output text 2>/dev/null)
-
-if [ -z "$M2M_CLIENT_SECRET" ] || [ "$M2M_CLIENT_SECRET" = "None" ]; then
-  echo -e "${RED}Error: Could not retrieve M2M client secret${NC}"
-  exit 1
-fi
-
 COGNITO_ISSUER="https://cognito-idp.${REGION}.amazonaws.com/${USER_POOL_ID_FOR_M2M}"
 
 # Check if OAuth provider already exists
@@ -602,12 +671,40 @@ if [ -n "$EXISTING_OAUTH" ] && echo "$EXISTING_OAUTH" | jq -e '.name' >/dev/null
   echo "✓ OAuth provider 'msp-gateway-cognito' already exists"
   
   # Check if client ID matches current M2M client
-  EXISTING_CLIENT_ID=$(echo "$EXISTING_OAUTH" | jq -r '.oauth2ProviderConfigOutput.includedOauth2ProviderConfig.clientId // empty')
+  EXISTING_CLIENT_ID=$(echo "$EXISTING_OAUTH" | jq -r '.oauth2ProviderConfigOutput.customOauth2ProviderConfig.clientId // .oauth2ProviderConfigOutput.includedOauth2ProviderConfig.clientId // empty')
   
   if [ "$EXISTING_CLIENT_ID" != "$M2M_CLIENT_ID" ]; then
     echo "  ⚠️  Client ID mismatch detected (existing: $EXISTING_CLIENT_ID, expected: $M2M_CLIENT_ID)"
     echo "  Deleting and recreating OAuth provider with correct client..."
     
+    echo "  Retrieving Cognito M2M client secret..."
+    set +e
+    M2M_SECRET_LOOKUP_OUTPUT=$(aws cognito-idp describe-user-pool-client \
+      --user-pool-id "$USER_POOL_ID_FOR_M2M" \
+      --client-id "$M2M_CLIENT_ID" \
+      --region "$REGION" \
+      --output json 2>&1)
+    M2M_SECRET_LOOKUP_STATUS=$?
+    set -e
+
+    if [ $M2M_SECRET_LOOKUP_STATUS -ne 0 ]; then
+      echo -e "${RED}Error: Failed to describe Cognito M2M app client${NC}"
+      echo "  User Pool ID: $USER_POOL_ID_FOR_M2M"
+      echo "  Client ID: $M2M_CLIENT_ID"
+      echo "  AWS CLI output:"
+      echo "$M2M_SECRET_LOOKUP_OUTPUT"
+      exit 1
+    fi
+
+    M2M_CLIENT_SECRET=$(echo "$M2M_SECRET_LOOKUP_OUTPUT" | jq -r '.UserPoolClient.ClientSecret // empty')
+
+    if [ -z "$M2M_CLIENT_SECRET" ] || [ "$M2M_CLIENT_SECRET" = "None" ]; then
+      echo -e "${RED}Error: Could not retrieve M2M client secret${NC}"
+      echo "  User Pool ID: $USER_POOL_ID_FOR_M2M"
+      echo "  Client ID: $M2M_CLIENT_ID"
+      exit 1
+    fi
+
     # Delete with error suppression
     aws bedrock-agentcore-control delete-oauth2-credential-provider \
       --name msp-gateway-cognito \
@@ -620,7 +717,8 @@ if [ -n "$EXISTING_OAUTH" ] && echo "$EXISTING_OAUTH" | jq -e '.name' >/dev/null
     # Retry loop for eventual consistency
     OAUTH_CREATED=false
     for attempt in 1 2 3 4; do
-      if aws bedrock-agentcore-control create-oauth2-credential-provider \
+      set +e
+      OAUTH_CREATE_OUTPUT=$(aws bedrock-agentcore-control create-oauth2-credential-provider \
         --name msp-gateway-cognito \
         --region "$REGION" \
         --credential-provider-vendor CustomOauth2 \
@@ -632,12 +730,16 @@ if [ -n "$EXISTING_OAUTH" ] && echo "$EXISTING_OAUTH" | jq -e '.name' >/dev/null
             \"clientId\": \"${M2M_CLIENT_ID}\",
             \"clientSecret\": \"${M2M_CLIENT_SECRET}\"
           }
-        }" >/dev/null 2>&1; then
+        }" 2>&1)
+      OAUTH_CREATE_STATUS=$?
+      set -e
+      if [ $OAUTH_CREATE_STATUS -eq 0 ]; then
         OAUTH_CREATED=true
         echo "  ✓ OAuth provider recreated with correct client"
         break
       else
         echo "    Attempt $attempt failed (Secrets Manager conflict), retrying in 10s..."
+        echo "    AWS CLI output: $OAUTH_CREATE_OUTPUT"
         sleep 10
       fi
     done
@@ -653,10 +755,39 @@ if [ -n "$EXISTING_OAUTH" ] && echo "$EXISTING_OAUTH" | jq -e '.name' >/dev/null
   fi
 else
   echo "Creating OAuth provider 'msp-gateway-cognito'..."
+  echo "  Retrieving Cognito M2M client secret..."
+  set +e
+  M2M_SECRET_LOOKUP_OUTPUT=$(aws cognito-idp describe-user-pool-client \
+    --user-pool-id "$USER_POOL_ID_FOR_M2M" \
+    --client-id "$M2M_CLIENT_ID" \
+    --region "$REGION" \
+    --output json 2>&1)
+  M2M_SECRET_LOOKUP_STATUS=$?
+  set -e
+
+  if [ $M2M_SECRET_LOOKUP_STATUS -ne 0 ]; then
+    echo -e "${RED}Error: Failed to describe Cognito M2M app client${NC}"
+    echo "  User Pool ID: $USER_POOL_ID_FOR_M2M"
+    echo "  Client ID: $M2M_CLIENT_ID"
+    echo "  AWS CLI output:"
+    echo "$M2M_SECRET_LOOKUP_OUTPUT"
+    exit 1
+  fi
+
+  M2M_CLIENT_SECRET=$(echo "$M2M_SECRET_LOOKUP_OUTPUT" | jq -r '.UserPoolClient.ClientSecret // empty')
+
+  if [ -z "$M2M_CLIENT_SECRET" ] || [ "$M2M_CLIENT_SECRET" = "None" ]; then
+    echo -e "${RED}Error: Could not retrieve M2M client secret${NC}"
+    echo "  User Pool ID: $USER_POOL_ID_FOR_M2M"
+    echo "  Client ID: $M2M_CLIENT_ID"
+    exit 1
+  fi
+
   # Retry loop for eventual consistency (in case of previous failed delete)
   OAUTH_CREATED=false
   for attempt in 1 2 3; do
-    if aws bedrock-agentcore-control create-oauth2-credential-provider \
+    set +e
+    OAUTH_CREATE_OUTPUT=$(aws bedrock-agentcore-control create-oauth2-credential-provider \
       --name msp-gateway-cognito \
       --region "$REGION" \
       --credential-provider-vendor CustomOauth2 \
@@ -668,14 +799,20 @@ else
           \"clientId\": \"${M2M_CLIENT_ID}\",
           \"clientSecret\": \"${M2M_CLIENT_SECRET}\"
         }
-      }" >/dev/null 2>&1; then
+      }" 2>&1)
+    OAUTH_CREATE_STATUS=$?
+    set -e
+    if [ $OAUTH_CREATE_STATUS -eq 0 ]; then
       OAUTH_CREATED=true
       echo "✓ OAuth provider created"
       break
     else
       if [ $attempt -lt 3 ]; then
         echo "  Attempt $attempt failed, retrying in 10s..."
+        echo "  AWS CLI output: $OAUTH_CREATE_OUTPUT"
         sleep 10
+      else
+        echo "  Final AWS CLI output: $OAUTH_CREATE_OUTPUT"
       fi
     fi
   done
@@ -734,7 +871,7 @@ deploy_mcp_server() {
     cd "$SCRIPT_DIR"; exit 1
   fi
 
-  local ARN=$(agentcore status 2>&1 | grep "Agent ARN:" -A 1 | grep "arn:aws" | grep -oE 'arn:aws:bedrock-agentcore:[^[:space:]]+' | head -1)
+  local ARN=$(resolve_runtime_arn_by_name "$MCP_NAME")
   if [ -z "$ARN" ]; then
     echo -e "${RED}Error: Could not get ${MCP_NAME} Runtime ARN${NC}" >&2
     cd "$SCRIPT_DIR"; exit 1
@@ -1234,7 +1371,7 @@ if [ -n "$GATEWAY_ID" ] && [ "$GATEWAY_ID" != "None" ] && [ "$GATEWAY_ID" != "GA
           --name "msp_permit_all_targets" \
           --description "Permit MSP agents to invoke all registered Gateway targets" \
           --policy-engine-id "$EXISTING_ENGINE_ID" \
-          --definition "{\"cedar\":{\"statement\":\"${CEDAR_STMT}\"}}" \
+          --definition "$(jq -cn --arg stmt "$CEDAR_STMT" '{cedar:{statement:$stmt}}')" \
           --region $REGION --output json 2>&1 || true)
 
         POLICY_ID=$(echo "$POLICY_RESPONSE" | jq -r '.policyId // empty' 2>/dev/null || true)
@@ -1249,14 +1386,28 @@ if [ -n "$GATEWAY_ID" ] && [ "$GATEWAY_ID" != "None" ] && [ "$GATEWAY_ID" != "GA
       fi
 
       # Attach policy engine to gateway in LOG_ONLY mode
+      CURRENT_GATEWAY_NAME=$(aws bedrock-agentcore-control get-gateway \
+        --gateway-identifier "$GATEWAY_ID" \
+        --region "$REGION" \
+        --query 'name' \
+        --output text 2>/dev/null || echo "msp-assistant-gateway")
+      CURRENT_GATEWAY_ROLE_ARN=$(aws bedrock-agentcore-control get-gateway \
+        --gateway-identifier "$GATEWAY_ID" \
+        --region "$REGION" \
+        --query 'roleArn' \
+        --output text 2>/dev/null || echo "$GATEWAY_ROLE_ARN")
       UPDATE_RESPONSE=$(aws bedrock-agentcore-control update-gateway \
         --gateway-identifier "$GATEWAY_ID" \
-        --policy-engine-configuration "{\"arn\":\"${POLICY_ENGINE_ARN}\",\"mode\":\"LOG_ONLY\"}" \
+        --name "$CURRENT_GATEWAY_NAME" \
+        --role-arn "$CURRENT_GATEWAY_ROLE_ARN" \
+        --protocol-type MCP \
+        --authorizer-type AWS_IAM \
+        --policy-engine-configuration "$(jq -cn --arg arn "$POLICY_ENGINE_ARN" --arg mode "LOG_ONLY" '{arn:$arn,mode:$mode}')" \
         --region $REGION --output json 2>&1 || true)
 
       if echo "$UPDATE_RESPONSE" | jq -e '.gatewayId' > /dev/null 2>&1; then
         echo "  ✓ Policy engine attached to gateway (LOG_ONLY)"
-        echo "    To enforce: aws bedrock-agentcore-control update-gateway --gateway-identifier $GATEWAY_ID --policy-engine-configuration '{\"arn\":\"$POLICY_ENGINE_ARN\",\"mode\":\"ENFORCE\"}' --region $REGION"
+        echo "    To enforce: aws bedrock-agentcore-control update-gateway --gateway-identifier $GATEWAY_ID --name \"$CURRENT_GATEWAY_NAME\" --role-arn \"$CURRENT_GATEWAY_ROLE_ARN\" --protocol-type MCP --authorizer-type AWS_IAM --policy-engine-configuration '{\"arn\":\"$POLICY_ENGINE_ARN\",\"mode\":\"ENFORCE\"}' --region $REGION"
       else
         echo -e "${YELLOW}  ⚠️  Failed to attach policy engine to gateway${NC}"
         echo "  Response: $UPDATE_RESPONSE"
@@ -1374,8 +1525,8 @@ ENVEOF
     exit 1
   fi
   
-  # Get ARN
-  ARN=$(agentcore status 2>&1 | grep "Agent ARN:" -A 1 | grep "arn:aws" | grep -oE 'arn:aws:bedrock-agentcore:[^[:space:]]+' | head -1)
+  # Get ARN from AWS API by runtime name (more reliable than parsing wrapped CLI output)
+  ARN=$(resolve_runtime_arn_by_name "${runtime_name}_a2a_runtime")
   
   if [ -z "$ARN" ]; then
     echo -e "${RED}Error: Could not get ${runtime_name} Runtime ARN${NC}"
@@ -1409,7 +1560,7 @@ for runtime_name in "${RUNTIMES[@]}"; do
     --agent-runtime-id "$RUNTIME_ID" \
     --region $REGION \
     --query 'roleArn' \
-    --output text 2>/dev/null)
+    --output text 2>/dev/null || true)
   
   if [ -n "$ROLE_ARN" ] && [ "$ROLE_ARN" != "None" ]; then
     ROLE_NAME=$(echo "$ROLE_ARN" | awk -F'/' '{print $NF}')
@@ -1516,7 +1667,7 @@ if [ $? -ne 0 ]; then
 fi
 
 # Verify ARN hasn't changed
-NEW_SUPERVISOR_ARN=$(agentcore status 2>&1 | grep "Agent ARN:" -A 1 | grep "arn:aws" | grep -oE 'arn:aws:bedrock-agentcore:[^[:space:]]+' | head -1)
+NEW_SUPERVISOR_ARN=$(resolve_runtime_arn_by_name "msp_supervisor_agent")
 
 echo ""
 echo "✓ Supervisor redeployed with A2A coordination"
@@ -1530,7 +1681,7 @@ SUPERVISOR_ROLE_ARN_FOR_A2A=$(aws bedrock-agentcore-control get-agent-runtime \
   --agent-runtime-id "$SUPERVISOR_RUNTIME_ID_FOR_ROLE" \
   --region $REGION \
   --query 'roleArn' \
-  --output text 2>/dev/null)
+  --output text 2>/dev/null || true)
 SUPERVISOR_ROLE_FOR_A2A=$(echo "$SUPERVISOR_ROLE_ARN_FOR_A2A" | awk -F'/' '{print $NF}')
 
 if [ -n "$SUPERVISOR_ROLE_FOR_A2A" ] && [ "$SUPERVISOR_ROLE_FOR_A2A" != "None" ]; then
@@ -1621,9 +1772,10 @@ else
 fi
 
 cd infrastructure/cdk
-cdk deploy MSPAssistantBackendStack --require-approval never \
+cdk deploy MSPAssistantBackendStack --exclusively --require-approval never \
   --context region=$REGION \
   --context account=$ACCOUNT_ID \
+  --context bootstrap_qualifier="$CDK_BOOTSTRAP_QUALIFIER" \
   --context supervisor_runtime_arn="${NEW_SUPERVISOR_ARN:-$SUPERVISOR_ARN}" \
   --context cloudwatch_a2a_arn="$A2A_ARN_cloudwatch" \
   --context security_a2a_arn="$A2A_ARN_security" \
@@ -1695,19 +1847,19 @@ CLOUDWATCH_ROLE_ARN=$(aws bedrock-agentcore-control get-agent-runtime \
   --agent-runtime-id $(echo $CLOUDWATCH_ARN | awk -F'/' '{print $NF}') \
   --region $REGION \
   --query 'roleArn' \
-  --output text 2>/dev/null)
+  --output text 2>/dev/null || true)
 
 AWS_API_ROLE_ARN=$(aws bedrock-agentcore-control get-agent-runtime \
   --agent-runtime-id $(echo $AWS_API_ARN | awk -F'/' '{print $NF}') \
   --region $REGION \
   --query 'roleArn' \
-  --output text 2>/dev/null)
+  --output text 2>/dev/null || true)
 
 KNOWLEDGE_ROLE_ARN=$(aws bedrock-agentcore-control get-agent-runtime \
   --agent-runtime-id $(echo $KNOWLEDGE_ARN | awk -F'/' '{print $NF}') \
   --region $REGION \
   --query 'roleArn' \
-  --output text 2>/dev/null)
+  --output text 2>/dev/null || true)
 
 # Extract role names from ARNs
 CLOUDWATCH_ROLE=$(echo $CLOUDWATCH_ROLE_ARN | awk -F'/' '{print $NF}')
@@ -1891,7 +2043,7 @@ SUPERVISOR_ROLE_ARN=$(aws bedrock-agentcore-control get-agent-runtime \
   --agent-runtime-id "$SUPERVISOR_RUNTIME_ID" \
   --region $REGION \
   --query 'roleArn' \
-  --output text 2>/dev/null)
+  --output text 2>/dev/null || true)
 SUPERVISOR_ROLE=$(echo $SUPERVISOR_ROLE_ARN | awk -F'/' '{print $NF}')
 
 if [ -n "$SUPERVISOR_ROLE" ]; then
@@ -1955,11 +2107,11 @@ if [ -n "$FRONTEND_URL" ] && [ "$FRONTEND_URL" != "null" ]; then
   if [ -n "$GW_API_ID" ] && [ "$GW_API_ID" != "None" ]; then
     echo "  Updating Gateway Response ACAO headers (API: $GW_API_ID)..."
     GW_UPDATED=0
-    for RESP_TYPE in UNAUTHORIZED ACCESS_DENIED DEFAULT_4XX DEFAULT_5XX; do
+    for RESP_TYPE in UNAUTHORIZED ACCESS_DENIED DEFAULT_4XX DEFAULT_5XX REQUEST_TOO_LARGE; do
       aws apigateway update-gateway-response \
         --rest-api-id "$GW_API_ID" \
         --response-type "$RESP_TYPE" \
-        --patch-operations "[{\"op\":\"replace\",\"path\":\"/responseParameters/gatewayresponse.header.Access-Control-Allow-Origin\",\"value\":\"'$FRONTEND_URL'\"}]" \
+        --patch-operations "[{\"op\":\"replace\",\"path\":\"/responseParameters/gatewayresponse.header.Access-Control-Allow-Origin\",\"value\":\"'$FRONTEND_URL'\"},{\"op\":\"replace\",\"path\":\"/responseParameters/gatewayresponse.header.Access-Control-Allow-Headers\",\"value\":\"'Content-Type,Authorization,X-Amzn-Trace-Id,Cache-Control,X-Workspace-Account'\"}]" \
         > /dev/null 2>&1 && GW_UPDATED=$((GW_UPDATED+1)) || true
     done
     if [ "$GW_UPDATED" -gt 0 ]; then
@@ -2044,7 +2196,7 @@ echo ""
 
 # Update index.html with Content Security Policy
 echo "Generating Content Security Policy with wildcard API Gateway support..."
-CSP_CONTENT="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://cognito-idp.$REGION.amazonaws.com https://cognito-identity.$REGION.amazonaws.com https://sts.$REGION.amazonaws.com https://*.execute-api.$REGION.amazonaws.com wss://*.execute-api.$REGION.amazonaws.com; font-src 'self' data:; img-src 'self' data: https:;"
+CSP_CONTENT="default-src 'self' https://cognito-idp.$REGION.amazonaws.com https://cognito-identity.$REGION.amazonaws.com https://sts.$REGION.amazonaws.com; script-src 'self'; style-src 'self'; connect-src 'self' https://cognito-idp.$REGION.amazonaws.com https://cognito-identity.$REGION.amazonaws.com https://sts.$REGION.amazonaws.com https://*.execute-api.$REGION.amazonaws.com https://*.s3.amazonaws.com https://*.s3.$REGION.amazonaws.com wss://*.execute-api.$REGION.amazonaws.com; font-src 'self' data:; img-src 'self' data: https:;"
 
 # Update index.html with generated CSP
 if grep -q "Content-Security-Policy" frontend/index.html; then
@@ -2068,6 +2220,7 @@ fi
 echo "✓ CSP configured for:"
 echo "  Cognito: https://cognito-idp.$REGION.amazonaws.com"
 echo "  API Gateway: https://$API_GATEWAY_ID.execute-api.$REGION.amazonaws.com"
+echo "  S3 direct uploads: https://*.s3.amazonaws.com and https://*.s3.$REGION.amazonaws.com"
 echo ""
 
 # NOW BUILD with real Cognito credentials embedded
@@ -2075,10 +2228,10 @@ echo "Building frontend React app with real Cognito credentials..."
 cd frontend
 
 # Install dependencies
-npm install
+run_frontend_npm install
 
 # Build with real environment variables
-npm run build
+run_frontend_npm run build
 
 # Return to project root to access outputs
 cd "$SCRIPT_DIR"
@@ -2188,12 +2341,17 @@ for RESOURCE_ID in $RESOURCES_WITH_OPTIONS; do
     echo "  Status $STATUS_CODE: Adding CloudFront URL..."
     
     # Update integration response to add CloudFront origin
+    PATCH_JSON=$(jq -cn \
+      --arg origin "'$CLOUDFRONT_URL'" \
+      --arg headers "'Content-Type,Authorization,X-Amzn-Trace-Id,Cache-Control,X-Workspace-Account'" \
+      '[{"op":"replace","path":"/responseParameters/method.response.header.Access-Control-Allow-Origin","value":$origin},{"op":"replace","path":"/responseParameters/method.response.header.Access-Control-Allow-Headers","value":$headers}]')
+
     UPDATE_RESULT=$(aws apigateway update-integration-response \
       --rest-api-id $API_ID \
       --resource-id $RESOURCE_ID \
       --http-method OPTIONS \
       --status-code $STATUS_CODE \
-      --patch-operations "op=replace,path=/responseParameters/method.response.header.Access-Control-Allow-Origin,value=\"'$CLOUDFRONT_URL'\"" \
+      --patch-operations "$PATCH_JSON" \
       --region $REGION \
       2>&1)
     
@@ -2202,6 +2360,7 @@ for RESOURCE_ID in $RESOURCES_WITH_OPTIONS; do
       UPDATED=$((UPDATED + 1))
     else
       echo "  ❌ Status $STATUS_CODE: Update failed"
+      echo "     $UPDATE_RESULT"
       FAILED=$((FAILED + 1))
     fi
   done
@@ -2228,7 +2387,11 @@ if [ "$UPDATED" -gt 0 ]; then
     echo -e "${YELLOW}⚠️  Failed to create deployment: $DEPLOY_RESULT${NC}"
   fi
 else
-  echo "✓ All OPTIONS methods already configured (or all failed to update)"
+  if [ "$FAILED" -gt 0 ]; then
+    echo "⚠ OPTIONS methods were not updated. The core deployment still completed, but the legacy CORS patch step failed."
+  else
+    echo "✓ All OPTIONS methods already configured"
+  fi
 fi
 
 # Re-enable exit-on-error
@@ -2238,24 +2401,97 @@ set -e
 echo ""
 echo -e "${YELLOW}[13/14] Creating Cognito user...${NC}"
 USER_POOL_ID=$(jq -r '.MSPAssistantBackendStack.CognitoUserPoolId // empty' infrastructure/cdk/outputs.json)
+USER_CREATION_STATUS="pending"
 
 # Validate user pool ID
 if [ -z "$USER_POOL_ID" ] || [ "$USER_POOL_ID" = "null" ]; then
   echo -e "${RED}Error: Failed to get Cognito User Pool ID from CDK outputs${NC}"
+  echo "  Deployment is stopping because login readiness cannot be guaranteed."
   exit 1
+else
+  # Refresh the value directly from CloudFormation as a second source of truth.
+  USER_POOL_ID_FROM_CF=$(aws cloudformation describe-stacks \
+    --stack-name MSPAssistantBackendStack \
+    --region "$REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='CognitoUserPoolId'].OutputValue" \
+    --output text 2>/dev/null || true)
+
+  if [ -n "$USER_POOL_ID_FROM_CF" ] && [ "$USER_POOL_ID_FROM_CF" != "None" ] && [ "$USER_POOL_ID_FROM_CF" != "null" ]; then
+    USER_POOL_ID="$USER_POOL_ID_FROM_CF"
+  fi
+
+  # Generate random temporary password meeting Cognito requirements
+  # Must have: 8+ chars, uppercase, lowercase, digit, symbol
+  TEMP_PASSWORD="Temp1$(openssl rand -base64 9 | tr -d '/+=' | head -c 9)!"
+
+  echo "  Verifying Cognito user pool: $USER_POOL_ID"
+  USER_POOL_READY=false
+  for attempt in 1 2 3 4 5 6 7 8; do
+    if aws cognito-idp describe-user-pool \
+      --user-pool-id "$USER_POOL_ID" \
+      --region "$REGION" >/dev/null 2>&1; then
+      USER_POOL_READY=true
+      break
+    fi
+    echo "  User pool not reachable yet (attempt $attempt/8), waiting 15s..."
+    sleep 15
+  done
+
+  if [ "$USER_POOL_READY" != true ]; then
+    echo -e "${RED}Error: Cognito user pool $USER_POOL_ID is not reachable from Cognito API${NC}"
+    echo "  CloudFormation output exists, but Cognito did not become queryable."
+    echo "  Login readiness cannot be guaranteed, so deployment is stopping."
+    echo ""
+    echo "  Diagnostic commands:"
+    echo "    aws cloudformation describe-stacks --stack-name MSPAssistantBackendStack --region $REGION --query \"Stacks[0].Outputs[?contains(OutputKey, 'Cognito')]\""
+    echo "    aws cloudformation describe-stack-resources --stack-name MSPAssistantBackendStack --region $REGION --query \"StackResources[?contains(ResourceType, 'Cognito')]\""
+    echo "    aws cognito-idp describe-user-pool --user-pool-id $USER_POOL_ID --region $REGION"
+    exit 1
+  fi
+
+  EXISTING_USER=$(aws cognito-idp admin-get-user \
+    --user-pool-id "$USER_POOL_ID" \
+    --username "$EMAIL" \
+    --region "$REGION" \
+    --query 'Username' \
+    --output text 2>/dev/null || true)
+
+  if ! aws cognito-idp describe-user-pool \
+    --user-pool-id "$USER_POOL_ID" \
+    --region "$REGION" >/dev/null 2>&1; then
+    echo -e "${RED}Error: Cognito user pool $USER_POOL_ID became unreachable right before user creation${NC}"
+    echo "  Login readiness cannot be guaranteed, so deployment is stopping."
+    exit 1
+  fi
+
+  if [ -n "$EXISTING_USER" ] && [ "$EXISTING_USER" != "None" ]; then
+    echo "User already exists in Cognito, resetting temporary password..."
+    if ! aws cognito-idp admin-set-user-password \
+      --user-pool-id "$USER_POOL_ID" \
+      --username "$EMAIL" \
+      --password "$TEMP_PASSWORD" \
+      --no-permanent \
+      --region "$REGION"; then
+      echo -e "${RED}Error: Failed to reset Cognito user password${NC}"
+      exit 1
+    fi
+    echo "✓ Existing Cognito user updated with a new temporary password"
+    USER_CREATION_STATUS="updated"
+  else
+    if ! aws cognito-idp admin-create-user \
+      --user-pool-id "$USER_POOL_ID" \
+      --username "$EMAIL" \
+      --user-attributes Name=email,Value=$EMAIL Name=email_verified,Value=true \
+      --temporary-password "$TEMP_PASSWORD" \
+      --message-action SUPPRESS \
+      --region "$REGION"; then
+      echo -e "${RED}Error: Failed to create Cognito user in pool $USER_POOL_ID${NC}"
+      exit 1
+    fi
+    echo "✓ Cognito user created"
+    USER_CREATION_STATUS="created"
+  fi
 fi
-
-# Generate random temporary password meeting Cognito requirements
-# Must have: 8+ chars, uppercase, lowercase, digit, symbol
-TEMP_PASSWORD="Temp1$(openssl rand -base64 9 | tr -d '/+=' | head -c 9)!"
-
-aws cognito-idp admin-create-user \
-  --user-pool-id $USER_POOL_ID \
-  --username $EMAIL \
-  --user-attributes Name=email,Value=$EMAIL Name=email_verified,Value=true \
-  --temporary-password "$TEMP_PASSWORD" \
-  --message-action SUPPRESS \
-  --region $REGION
 
 echo ""
 echo -e "${YELLOW}[14/14] Syncing runbooks to Bedrock Knowledge Base...${NC}"
@@ -2287,10 +2523,16 @@ echo "Frontend URL: $(jq -r '.MSPAssistantFrontendStack.FrontendURL' infrastruct
 echo "API URL: $(jq -r '.MSPAssistantBackendStack.APIURL' infrastructure/cdk/outputs.json)"
 echo "User Pool ID: $USER_POOL_ID"
 echo ""
-echo "Sign-in credentials:"
-echo "  Email: $EMAIL"
-echo "  Temporary password: $TEMP_PASSWORD"
-echo ""
+if [ "$USER_CREATION_STATUS" = "created" ] || [ "$USER_CREATION_STATUS" = "updated" ]; then
+  echo "Sign-in credentials:"
+  echo "  Email: $EMAIL"
+  echo "  Temporary password: $TEMP_PASSWORD"
+  echo ""
+else
+  echo "Sign-in credentials:"
+  echo "  Not available because deployment stops before completion if Cognito login setup fails."
+  echo ""
+fi
 echo "✅ Deployment Architecture:"
 echo "  1. Supervisor Runtime deployed FIRST with real ARN"
 echo "  2. CDK read real ARN from outputs.json"
@@ -2303,8 +2545,13 @@ echo "  Your application is ready to use!"
 echo ""
 echo "Next steps:"
 echo "  1. Access your application: $(jq -r '.MSPAssistantFrontendStack.FrontendURL' infrastructure/cdk/outputs.json)"
-echo "  2. Sign in with the credentials above"
-echo "  3. Complete password setup"
+if [ "$USER_CREATION_STATUS" = "created" ] || [ "$USER_CREATION_STATUS" = "updated" ]; then
+  echo "  2. Sign in with the credentials above"
+  echo "  3. Complete password setup"
+else
+  echo "  2. Review Cognito diagnostics from the failed deployment output"
+  echo "  3. Re-run deployment after Cognito is healthy"
+fi
 echo ""
 echo "View observability: https://console.aws.amazon.com/cloudwatch/home?region=$REGION#genai-observability"
 echo ""

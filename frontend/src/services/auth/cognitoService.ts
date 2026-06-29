@@ -36,7 +36,6 @@ import {
   CognitoUser,
   AuthenticationDetails,
   CognitoUserSession,
-  CognitoUserAttribute,
 } from 'amazon-cognito-identity-js';
 import type { AuthTokens, User } from '../../types';
 
@@ -74,6 +73,63 @@ const poolData = {
 };
 
 const userPool = new CognitoUserPool(poolData);
+const cognitoRegion = import.meta.env.VITE_AWS_REGION;
+
+function decodeJwtPayload(token: string): Record<string, any> {
+  const [, payload] = token.split('.');
+  if (!payload) {
+    throw new Error('Invalid Cognito token payload');
+  }
+  const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+  return JSON.parse(window.atob(padded));
+}
+
+async function signInWithPasswordAuth(email: string, password: string): Promise<{ user: User; tokens: AuthTokens }> {
+  const response = await fetch(`https://cognito-idp.${cognitoRegion}.amazonaws.com/`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-amz-json-1.1',
+      'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth',
+    },
+    body: JSON.stringify({
+      AuthFlow: 'USER_PASSWORD_AUTH',
+      ClientId: poolData.ClientId,
+      AuthParameters: {
+        USERNAME: email,
+        PASSWORD: password,
+      },
+    }),
+  });
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(payload?.message || payload?.Message || 'Authentication failed');
+  }
+
+  if (payload?.ChallengeName === 'NEW_PASSWORD_REQUIRED') {
+    throw new Error('Password change required. Please reset this user as permanent or use the password-change flow.');
+  }
+
+  const auth = payload?.AuthenticationResult;
+  if (!auth?.IdToken || !auth?.AccessToken) {
+    throw new Error('Authentication result did not include Cognito tokens');
+  }
+
+  const idPayload = decodeJwtPayload(auth.IdToken);
+  const tokens: AuthTokens = {
+    idToken: auth.IdToken,
+    accessToken: auth.AccessToken,
+    refreshToken: auth.RefreshToken || '',
+  };
+  const user: User = {
+    userId: idPayload.sub,
+    email: idPayload.email || email,
+    username: idPayload['cognito:username'] || idPayload.email || email,
+  };
+
+  return { user, tokens };
+}
 
 /**
  * Sign in with email and password
@@ -101,8 +157,13 @@ export const signIn = async (
         resolve({ user, tokens });
       },
 
-      onFailure: (err) => {
-        reject(new Error(err.message || 'Authentication failed'));
+      onFailure: async (err) => {
+        try {
+          const fallbackResult = await signInWithPasswordAuth(email, password);
+          resolve(fallbackResult);
+        } catch (fallbackError: any) {
+          reject(new Error(fallbackError?.message || err.message || 'Authentication failed'));
+        }
       },
 
       newPasswordRequired: (userAttributes) => {

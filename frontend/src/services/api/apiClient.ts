@@ -24,13 +24,52 @@
 
 import axios, { AxiosInstance, AxiosError } from 'axios';
 import { getInMemoryTokens, signOut } from '../auth/cognitoService';
+import { useAccountStore } from '../../store/accountStore';
 import type { ChatRequest, ChatResponse, ChatPollResponse, Account, SSEProgressEvent } from '../../types';
+import type {
+  AnomalyResponse,
+  ComparisonResponse,
+  CostAnalyticsResponse,
+  CostFilterOptions,
+  CostFilterState,
+  DrilldownResponse,
+  ForecastResponse,
+  ReportJob,
+} from '../../types/cost';
+import type {
+  AdminUser,
+  AdminBootstrapResponse,
+  AlertRule,
+  AuditLogEntry,
+  InfrastructureAnalysisJob,
+  InfrastructureUploadSession,
+  IacAnalysisResponse,
+  IacSimulationResponse,
+  InfracostComparisonResponse,
+  InfracostEstimateResponse,
+  MonitoringConfig,
+  MonitoringIncident,
+  MonitoringRun,
+  MonitoringSummary,
+  MonitoringWorkerStatus,
+  NotificationHistoryEntry,
+  PlatformSettings,
+  PlatformWebhookSettings,
+  SecurityInventoryResponse,
+  BillingPreviewResponse,
+  BillingReportJob,
+  BillingSyncRun,
+} from '../../types/platform';
 
 /** Payload for the two-step account creation flow (Step 3 — finalise with AWS account ID). */
 interface AccountCreateRequest {
   account_name: string;
   account_id: string;
   description?: string;
+}
+
+interface AccountRenameRequest {
+  display_name: string;
 }
 
 /** Response from account creation including the persisted Account record and IAM setup instructions. */
@@ -53,10 +92,75 @@ class APIClient {
   // Shared promise prevents concurrent 401 restores from racing
   private restorePromise: Promise<any> | null = null;
 
+  private getSelectedAccountId(): string {
+    return useAccountStore.getState().selectedAccount?.id || 'default';
+  }
+
+  private getSelectedCostScopeAccountIds(filters: Partial<CostFilterState> = {}): string | undefined {
+    const selectedAccount = useAccountStore.getState().selectedAccount;
+    if (selectedAccount?.type === 'customer' && selectedAccount.account_id) {
+      return selectedAccount.account_id;
+    }
+    return filters.accounts?.join(',');
+  }
+
+  private shouldAttachSelectedAccount(config: { url?: string | undefined }): boolean {
+    const requestUrl = config.url || '';
+    return !requestUrl.startsWith('/billing/');
+  }
+
+  private getDownloadFilename(contentDisposition: string | undefined, fallback: string): string {
+    if (!contentDisposition) {
+      return fallback;
+    }
+    const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
+    if (utf8Match?.[1]) {
+      return decodeURIComponent(utf8Match[1]);
+    }
+    const basicMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
+    if (basicMatch?.[1]) {
+      return basicMatch[1];
+    }
+    return fallback;
+  }
+
+  private triggerBrowserDownload(blob: Blob, filename: string) {
+    const objectUrl = window.URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.URL.revokeObjectURL(objectUrl);
+  }
+
+  private normalizeApiError(error: AxiosError): Error {
+    const responseData = error.response?.data as { detail?: string; message?: string } | undefined;
+    const detail = responseData?.detail || responseData?.message;
+    if (detail) {
+      return new Error(detail);
+    }
+    if (error.code === 'ECONNABORTED') {
+      return new Error('The request timed out. Please try again.');
+    }
+    if (!error.response) {
+      return new Error('Unable to reach the backend service. Check your network connection.');
+    }
+    if (error.response.status === 413) {
+      return new Error('The uploaded infrastructure file is too large. Keep project archives under 50 MB and report templates under 10 MB.');
+    }
+    if (error.response.status === 401) {
+      return new Error('Your session has expired. Please sign in again.');
+    }
+    return new Error(`Request failed with status ${error.response.status}.`);
+  }
+
   constructor() {
     this.client = axios.create({
       baseURL: API_BASE_URL,
       withCredentials: true, // Send httpOnly refresh cookie on every request
+      timeout: 30_000,
       headers: {
         'Content-Type': 'application/json',
       },
@@ -68,6 +172,24 @@ class APIClient {
         const { idToken } = getInMemoryTokens();
         if (idToken) {
           config.headers.Authorization = `Bearer ${idToken}`;
+        }
+        if (!this.shouldAttachSelectedAccount(config)) {
+          return config;
+        }
+        const selectedAccountId = useAccountStore.getState().selectedAccount?.id || 'default';
+        const currentParams = config.params;
+        if (currentParams instanceof URLSearchParams) {
+          if (!currentParams.has('account_name')) {
+            currentParams.set('account_name', selectedAccountId);
+          }
+        } else {
+          config.params = {
+            ...(typeof currentParams === 'object' && currentParams ? currentParams : {}),
+            account_name:
+              (typeof currentParams === 'object' && currentParams && 'account_name' in currentParams)
+                ? (currentParams as Record<string, unknown>).account_name
+                : selectedAccountId,
+          };
         }
         return config;
       },
@@ -99,11 +221,11 @@ class APIClient {
           } catch {
             signOut();
             window.location.href = '/login';
-            return Promise.reject(error);
+            return Promise.reject(this.normalizeApiError(error));
           }
         }
 
-        return Promise.reject(error);
+        return Promise.reject(this.normalizeApiError(error));
       }
     );
   }
@@ -127,7 +249,7 @@ class APIClient {
     // Step 1: Submit request (returns instantly with request_id)
     const submitRes = await this.client.post('/chat', {
       message: request.message,
-      account_name: request.account_name,
+      account_name: request.account_name || this.getSelectedAccountId(),
       workflow_enabled: request.workflow_enabled,
       full_automation: request.full_automation,
       conversation_id: request.conversation_id,
@@ -211,7 +333,7 @@ class APIClient {
     // Step 1: Submit request (returns instantly with request_id)
     const submitRes = await this.client.post('/chat', {
       message: request.message,
-      account_name: request.account_name,
+      account_name: request.account_name || this.getSelectedAccountId(),
       workflow_enabled: request.workflow_enabled,
       full_automation: request.full_automation,
       conversation_id: request.conversation_id,
@@ -246,10 +368,35 @@ class APIClient {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let pendingContentText = '';
+      let pendingContentAgent = '';
+      let pendingContentReasoning = false;
+      let lastContentFlush = 0;
       // IMPORTANT: currentEvent/currentData must be OUTSIDE the while loop
       // so they persist across chunk boundaries when SSE events span multiple chunks
       let currentEvent = '';
       let currentData = '';
+
+      const flushPendingContent = (force = false) => {
+        if (!pendingContentText) {
+          return;
+        }
+        const now = Date.now();
+        if (!force && now - lastContentFlush < 90) {
+          return;
+        }
+        onEvent({
+          event: 'content',
+          data: {
+            text: pendingContentText,
+            agent_type: pendingContentAgent,
+            is_reasoning: pendingContentReasoning,
+          } as SSEProgressEvent['data'],
+          request_id,
+        });
+        pendingContentText = '';
+        lastContentFlush = now;
+      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -283,16 +430,27 @@ class APIClient {
               data: parsedData,
               request_id,
             };
-            onEvent(sseEvent);
+
+            if (currentEvent === 'content') {
+              pendingContentText += parsedData.text || parsedData.chunk || parsedData.content || '';
+              pendingContentAgent = parsedData.agent_type || pendingContentAgent;
+              pendingContentReasoning = parsedData.is_reasoning === true;
+              flushPendingContent();
+            } else {
+              flushPendingContent(true);
+              onEvent(sseEvent);
+            }
 
             // Return on complete event
             if (currentEvent === 'complete' && parsedData.result) {
+              flushPendingContent(true);
               reader.cancel();
               return parsedData.result as ChatResponse;
             }
 
             // Throw on error event (must be outside try/catch to propagate correctly)
             if (currentEvent === 'error') {
+              flushPendingContent(true);
               reader.cancel();
               throw new Error(parsedData.message || 'Stream error');
             }
@@ -312,7 +470,15 @@ class APIClient {
             data: parsedData,
             request_id,
           };
-          onEvent(sseEvent);
+          if (currentEvent === 'content') {
+            pendingContentText += parsedData.text || parsedData.chunk || parsedData.content || '';
+            pendingContentAgent = parsedData.agent_type || pendingContentAgent;
+            pendingContentReasoning = parsedData.is_reasoning === true;
+            flushPendingContent(true);
+          } else {
+            flushPendingContent(true);
+            onEvent(sseEvent);
+          }
           if (currentEvent === 'complete' && parsedData.result) {
             return parsedData.result as ChatResponse;
           }
@@ -322,6 +488,7 @@ class APIClient {
       }
 
       // Stream ended without complete event — fall back to poll
+      flushPendingContent(true);
       return this.pollForResult(request_id, onEvent);
 
     } catch (streamError: any) {
@@ -412,11 +579,13 @@ class APIClient {
     agentType?: string | null;
     timestamp: string;
   }>> {
-    let url = `/chat/history?k=${k}`;
-    if (conversationId) {
-      url += `&conversation_id=${encodeURIComponent(conversationId)}`;
-    }
-    const response = await this.client.get(url);
+    const response = await this.client.get('/chat/history', {
+      params: {
+        k,
+        conversation_id: conversationId,
+        account_name: this.getSelectedAccountId(),
+      },
+    });
     return response.data.messages || [];
   }
 
@@ -480,6 +649,14 @@ class APIClient {
    */
   async deleteAccount(accountName: string): Promise<{ success: boolean; message: string }> {
     const response = await this.client.delete(`/accounts/${encodeURIComponent(accountName)}`);
+    return response.data;
+  }
+
+  /**
+   * Update customer-facing account display name without changing internal IAM keying.
+   */
+  async updateAccountDisplayName(accountName: string, request: AccountRenameRequest): Promise<{ success: boolean; message: string; account: Account }> {
+    const response = await this.client.put(`/accounts/${encodeURIComponent(accountName)}`, request);
     return response.data;
   }
 
@@ -558,6 +735,16 @@ class APIClient {
     return response.data;
   }
 
+  async getSecurityInventory(forceRefresh = false): Promise<SecurityInventoryResponse> {
+    const response = await this.client.get('/security/inventory', {
+      params: {
+        account_name: this.getSelectedAccountId(),
+        force_refresh: forceRefresh,
+      },
+    });
+    return response.data.data;
+  }
+
   /**
    * Get pending workflow approvals
    */
@@ -601,7 +788,9 @@ class APIClient {
       await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL));
 
       try {
-        const pollRes = await this.client.get(`/chat/${requestId}`);
+        const pollRes = await this.client.get(`/chat/${requestId}`, {
+          params: { include_streaming_events: true },
+        });
         const data = pollRes.data;
 
         // Emit incremental step progress events
@@ -667,6 +856,492 @@ class APIClient {
   async getAutomationProgress(workflowId: string): Promise<any> {
     const response = await this.client.get(`/workflows/${workflowId}/progress`);
     return response.data;
+  }
+
+  private buildCostParams(filters: Partial<CostFilterState> = {}) {
+    const startDate = filters.startDate?.trim();
+    const endDate = filters.endDate?.trim();
+    const normalizedStart = startDate && endDate && startDate > endDate ? endDate : startDate;
+    const normalizedEnd = startDate && endDate && startDate > endDate ? startDate : endDate;
+    return {
+      account_name: this.getSelectedAccountId(),
+      start_date: normalizedStart,
+      end_date: normalizedEnd,
+      accounts: this.getSelectedCostScopeAccountIds(filters),
+      regions: filters.regions?.join(','),
+      services: filters.services?.join(','),
+      usage_types: filters.usageTypes?.join(','),
+      record_types: filters.recordTypes?.join(','),
+      project: filters.project?.join(','),
+      environment: filters.environment?.join(','),
+      ownership: filters.ownership?.join(','),
+      type: filters.type?.join(','),
+      team: filters.team?.join(','),
+      cost_center: filters.costCenter?.join(','),
+      severity: filters.severity,
+    };
+  }
+
+  async getCostAnalytics(filters: CostFilterState): Promise<CostAnalyticsResponse> {
+    const response = await this.client.get('/costs/analytics', { params: this.buildCostParams(filters) });
+    return response.data.data;
+  }
+
+  async getCostFilterOptions(startDate?: string, endDate?: string): Promise<CostFilterOptions> {
+    const normalizedStart = startDate && endDate && startDate > endDate ? endDate : startDate;
+    const normalizedEnd = startDate && endDate && startDate > endDate ? startDate : endDate;
+    const response = await this.client.get('/costs/filters', {
+      params: {
+        account_name: this.getSelectedAccountId(),
+        accounts: this.getSelectedCostScopeAccountIds(),
+        start_date: normalizedStart,
+        end_date: normalizedEnd,
+      },
+    });
+    return response.data.data;
+  }
+
+  async getCostForecast(filters: CostFilterState, horizonDays: number, groupBy?: string): Promise<ForecastResponse> {
+    const response = await this.client.get('/costs/forecast', {
+      params: {
+        ...this.buildCostParams(filters),
+        horizon_days: horizonDays,
+        group_by: groupBy,
+      },
+    });
+    return response.data.data;
+  }
+
+  async getCostAnomalies(filters: CostFilterState): Promise<AnomalyResponse> {
+    const response = await this.client.get('/costs/anomalies', { params: this.buildCostParams(filters) });
+    return response.data.data;
+  }
+
+  async getCostComparison(filters: CostFilterState, compareBy: string): Promise<ComparisonResponse> {
+    const response = await this.client.get('/costs/comparison', {
+      params: { ...this.buildCostParams(filters), compare_by: compareBy },
+    });
+    return response.data.data;
+  }
+
+  async getCostDrilldown(filters: CostFilterState, path: string[]): Promise<DrilldownResponse> {
+    const response = await this.client.get('/costs/drilldown', {
+      params: { ...this.buildCostParams(filters), path: path.join(',') },
+    });
+    return response.data.data;
+  }
+
+  async generateReport(payload: {
+    report_name: string;
+    report_type: string;
+    output_format: string;
+    filters: Partial<CostFilterState>;
+    schedule?: Record<string, unknown>;
+    delivery?: Record<string, unknown>;
+  }): Promise<ReportJob> {
+    const response = await this.client.post('/reports/generate', {
+      ...payload,
+      filters: this.buildCostParams(payload.filters),
+    });
+    return response.data.data;
+  }
+
+  async getReportHistory(): Promise<ReportJob[]> {
+    const response = await this.client.get('/reports/history');
+    return response.data.data.reports;
+  }
+
+  async getReport(reportId: string): Promise<ReportJob> {
+    const response = await this.client.get(`/reports/${reportId}`);
+    return response.data.data;
+  }
+
+  getReportDownloadUrl(reportId: string): string {
+    return `${API_BASE_URL}/reports/${reportId}/download`;
+  }
+
+  async getBillingPreview(params: {
+    start_date?: string;
+    end_date?: string;
+    accounts?: string[];
+    services?: string[];
+    sync_missing?: boolean;
+  }): Promise<BillingPreviewResponse> {
+    const response = await this.client.get('/billing/preview', {
+      params: {
+        start_date: params.start_date,
+        end_date: params.end_date,
+        accounts: params.accounts?.join(','),
+        services: params.services?.join(','),
+        sync_missing: params.sync_missing ?? true,
+      },
+    });
+    return response.data.data;
+  }
+
+  async runDailyBillingSync(params: {
+    run_date?: string;
+    force?: boolean;
+    accounts?: string[];
+    services?: string[];
+  }): Promise<BillingSyncRun> {
+    const response = await this.client.post('/billing/sync/daily', null, {
+      params: {
+        run_date: params.run_date,
+        force: params.force ?? false,
+        accounts: params.accounts?.join(','),
+        services: params.services?.join(','),
+      },
+    });
+    return response.data.data;
+  }
+
+  async generateBillingReport(payload: {
+    report_name: string;
+    output_format: string;
+    start_date?: string;
+    end_date?: string;
+    accounts?: string[];
+    services?: string[];
+    schedule?: Record<string, unknown>;
+    delivery?: Record<string, unknown>;
+  }): Promise<BillingReportJob> {
+    const response = await this.client.post('/billing/reports/generate', payload);
+    const job = response.data.data as BillingReportJob;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('billing-report-job-queued', { detail: job }));
+    }
+    return job;
+  }
+
+  async getBillingReportHistory(): Promise<BillingReportJob[]> {
+    const response = await this.client.get('/billing/reports/history');
+    return response.data.data.reports;
+  }
+
+  async downloadBillingReport(reportId: string, fallbackName = 'billing-report.xlsx'): Promise<void> {
+    const response = await this.client.get(`/billing/reports/${reportId}/download`, {
+      responseType: 'blob',
+    });
+    const filename = this.getDownloadFilename(response.headers['content-disposition'], fallbackName);
+    this.triggerBrowserDownload(response.data, filename);
+  }
+
+  getBillingReportDownloadUrl(reportId: string): string {
+    return `${API_BASE_URL}/billing/reports/${reportId}/download`;
+  }
+
+  async getBillingSchedules(): Promise<Record<string, string>> {
+    const response = await this.client.get('/billing/schedules');
+    return response.data.data;
+  }
+
+  async updateBillingSchedules(payload: Record<string, string>): Promise<Record<string, string>> {
+    const response = await this.client.put('/billing/schedules', payload);
+    return response.data.data;
+  }
+
+  async getAdminUsers(): Promise<AdminUser[]> {
+    const response = await this.client.get('/admin/users');
+    return response.data.data;
+  }
+
+  async createAdminUser(payload: { name: string; email: string; role: string }): Promise<AdminUser> {
+    const response = await this.client.post('/admin/users', payload);
+    return response.data.data;
+  }
+
+  async updateAdminUser(userId: string, payload: Partial<AdminUser>): Promise<AdminUser> {
+    const response = await this.client.put(`/admin/users/${userId}`, payload);
+    return response.data.data;
+  }
+
+  async deleteAdminUser(userId: string): Promise<void> {
+    await this.client.delete(`/admin/users/${userId}`);
+  }
+
+  async getWebhookSettings(): Promise<PlatformWebhookSettings> {
+    const response = await this.client.get('/settings/webhooks');
+    return response.data.data;
+  }
+
+  async configureWebhooks(payload: Partial<PlatformWebhookSettings>): Promise<PlatformWebhookSettings> {
+    const response = await this.client.post('/settings/webhooks/configure', payload);
+    return response.data.data;
+  }
+
+  async getPlatformSettings(): Promise<PlatformSettings> {
+    const response = await this.client.get('/settings');
+    return response.data.data;
+  }
+
+  async getAdminBootstrap(): Promise<AdminBootstrapResponse> {
+    const response = await this.client.get('/admin/bootstrap');
+    return response.data.data;
+  }
+
+  async updatePlatformSettings(payload: Partial<PlatformSettings>): Promise<PlatformSettings> {
+    const response = await this.client.put('/settings', payload);
+    return response.data.data;
+  }
+
+  async getAuditLogs(): Promise<AuditLogEntry[]> {
+    const response = await this.client.get('/admin/audit-logs');
+    return response.data.data;
+  }
+
+  async estimateInfracost(payload: { iac_content: string; provider: string }): Promise<InfracostEstimateResponse> {
+    const response = await this.client.post('/infracost/estimate', payload);
+    return response.data.data;
+  }
+
+  async compareInfracost(payload: { current_iac: string; proposed_iac: string; provider: string }): Promise<InfracostComparisonResponse> {
+    const response = await this.client.post('/infracost/compare', payload);
+    return response.data.data;
+  }
+
+  async getInfracostPolicies(): Promise<Array<{ name: string; rule: string; threshold: number; action: string }>> {
+    const response = await this.client.get('/infracost/policies');
+    return response.data.data;
+  }
+
+  async createInfrastructureUploadSession(payload: {
+    filename: string;
+    templateFilename?: string | null;
+    assumptions?: Record<string, unknown>;
+    projectContentType?: string;
+    templateContentType?: string;
+  }): Promise<InfrastructureUploadSession> {
+    const response = await this.client.post('/infracost/upload-sessions', {
+      filename: payload.filename,
+      template_filename: payload.templateFilename,
+      assumptions: payload.assumptions || {},
+      project_content_type: payload.projectContentType,
+      template_content_type: payload.templateContentType,
+    });
+    return response.data.data;
+  }
+
+  async completeInfrastructureUpload(jobId: string): Promise<InfrastructureAnalysisJob> {
+    const response = await this.client.post(`/infracost/upload-sessions/${jobId}/complete`);
+    return response.data.data;
+  }
+
+  async getInfrastructureAnalysisJob(jobId: string): Promise<InfrastructureAnalysisJob> {
+    const response = await this.client.get(`/infracost/upload-sessions/${jobId}`);
+    return response.data.data;
+  }
+
+  async startInfrastructureAnalysisFromS3(payload: {
+    s3Url: string;
+    templateS3Url?: string | null;
+    assumptions?: Record<string, unknown>;
+  }): Promise<InfrastructureAnalysisJob> {
+    const response = await this.client.post('/infracost/analyze-s3', {
+      s3_url: payload.s3Url,
+      template_s3_url: payload.templateS3Url || null,
+      assumptions: payload.assumptions || {},
+    });
+    return response.data.data;
+  }
+
+  private async uploadFileToPresignedUrl(
+    target: InfrastructureUploadSession['project_upload'],
+    file: File,
+    onUploadProgress?: (progress: number) => void,
+  ): Promise<void> {
+    await axios.put(target.url, file, {
+      headers: target.headers,
+      onUploadProgress: (event) => {
+        if (!event.total || !onUploadProgress) return;
+        onUploadProgress(Math.round((event.loaded / event.total) * 100));
+      },
+    });
+  }
+
+  private async waitForInfrastructureAnalysisJob(
+    jobId: string,
+    onUploadProgress?: (progress: number) => void,
+  ): Promise<InfrastructureAnalysisJob> {
+    const pollStartedAt = Date.now();
+    const timeoutMs = 10 * 60 * 1000;
+
+    while (Date.now() - pollStartedAt < timeoutMs) {
+      const job = await this.getInfrastructureAnalysisJob(jobId);
+      if (onUploadProgress) {
+        onUploadProgress(Math.max(0, Math.min(100, Math.round(job.progress || 0))));
+      }
+      if (job.status === 'completed') {
+        return job;
+      }
+      if (job.status === 'failed') {
+        throw new Error(job.error || job.message || 'Infrastructure analysis failed.');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+
+    throw new Error('Infrastructure analysis timed out. Please try again.');
+  }
+
+  async uploadInfrastructureProject(
+    payload: {
+      file: File;
+      templateFile?: File | null;
+      assumptions?: Record<string, unknown>;
+    },
+    onUploadProgress?: (progress: number) => void,
+  ): Promise<IacAnalysisResponse> {
+    const session = await this.createInfrastructureUploadSession({
+      filename: payload.file.name,
+      templateFilename: payload.templateFile?.name || null,
+      assumptions: payload.assumptions,
+      projectContentType: payload.file.type || 'application/octet-stream',
+      templateContentType: payload.templateFile?.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+
+    if (payload.file.size > session.max_project_bytes) {
+      throw new Error(`The selected project archive is too large. Keep it under ${Math.round(session.max_project_bytes / (1024 * 1024))} MB.`);
+    }
+    if (payload.templateFile && payload.templateFile.size > session.max_template_bytes) {
+      throw new Error(`The selected Excel template is too large. Keep it under ${Math.round(session.max_template_bytes / (1024 * 1024))} MB.`);
+    }
+
+    await this.uploadFileToPresignedUrl(session.project_upload, payload.file, (progress) => {
+      if (onUploadProgress) {
+        onUploadProgress(Math.min(progress, 90));
+      }
+    });
+
+    if (payload.templateFile && session.template_upload) {
+      await this.uploadFileToPresignedUrl(session.template_upload, payload.templateFile);
+    }
+
+    if (onUploadProgress) {
+      onUploadProgress(95);
+    }
+
+    await this.completeInfrastructureUpload(session.job_id);
+    await this.waitForInfrastructureAnalysisJob(session.job_id, onUploadProgress);
+    return this.getInfrastructureAnalysis(session.analysis_id);
+  }
+
+  async analyzeInfrastructureFromS3(
+    payload: {
+      s3Url: string;
+      templateS3Url?: string | null;
+      assumptions?: Record<string, unknown>;
+    },
+    onProgress?: (progress: number) => void,
+  ): Promise<IacAnalysisResponse> {
+    const job = await this.startInfrastructureAnalysisFromS3(payload);
+    if (onProgress) {
+      onProgress(Math.max(5, Math.round(job.progress || 5)));
+    }
+    await this.waitForInfrastructureAnalysisJob(job.job_id, onProgress);
+    return this.getInfrastructureAnalysis(job.analysis_id);
+  }
+
+  async getInfrastructureAnalysis(analysisId: string): Promise<IacAnalysisResponse> {
+    const response = await this.client.get(`/infracost/analysis/${analysisId}`);
+    return response.data.data;
+  }
+
+  async simulateInfrastructureAnalysis(
+    analysisId: string,
+    payload: {
+      service?: string;
+      scale_multiplier?: number;
+      rds_multi_az?: boolean;
+      traffic_growth_multiplier?: number;
+    },
+  ): Promise<IacSimulationResponse> {
+    const response = await this.client.post(`/infracost/analysis/${analysisId}/simulate`, payload);
+    return response.data.data;
+  }
+
+  async generateInfrastructureReports(analysisId: string): Promise<Record<string, string>> {
+    const response = await this.client.post(`/infracost/analysis/${analysisId}/reports`);
+    return response.data.data;
+  }
+
+  getInfrastructureReportDownloadUrl(analysisId: string, format: 'csv' | 'xlsx' | 'pdf' | 'svg'): string {
+    return `${API_BASE_URL}/infracost/analysis/${analysisId}/reports/${format}`;
+  }
+
+  async getAlerts(params?: { start_date?: string; end_date?: string; severity?: string }) {
+    const response = await this.client.get('/alerts', { params });
+    return response.data.data;
+  }
+
+  async getMonitoringConfig(): Promise<MonitoringConfig> {
+    const response = await this.client.get('/monitoring/config');
+    return response.data.data;
+  }
+
+  async updateMonitoringConfig(payload: Partial<MonitoringConfig>): Promise<MonitoringConfig> {
+    const response = await this.client.put('/monitoring/config', payload);
+    return response.data.data;
+  }
+
+  async getMonitoringSummary(): Promise<MonitoringSummary> {
+    const response = await this.client.get('/monitoring/summary');
+    return response.data.data;
+  }
+
+  async getMonitoringIncidents(params?: { status?: 'active' | 'resolved'; limit?: number }): Promise<MonitoringIncident[]> {
+    const response = await this.client.get('/monitoring/incidents', { params });
+    return response.data.data;
+  }
+
+  async getMonitoringRuns(limit = 50): Promise<MonitoringRun[]> {
+    const response = await this.client.get('/monitoring/runs', { params: { limit } });
+    return response.data.data;
+  }
+
+  async getMonitoringWorkerStatus(): Promise<MonitoringWorkerStatus> {
+    const response = await this.client.get('/monitoring/worker-status');
+    return response.data.data;
+  }
+
+  async runMonitoringEvaluation(accounts?: string[]) {
+    const response = await this.client.post('/monitoring/evaluate', accounts ? { accounts } : {});
+    return response.data.data;
+  }
+
+  async evaluateAlerts(params?: { start_date?: string; end_date?: string; severity?: string }) {
+    const response = await this.client.post('/alerts/evaluate', undefined, { params });
+    return response.data.data;
+  }
+
+  async getAlertRules(): Promise<AlertRule[]> {
+    const response = await this.client.get('/alert-rules');
+    return response.data.data;
+  }
+
+  async createAlertRule(payload: { name: string; type: string; threshold?: number; severity?: string; channels: string[]; enabled: boolean }): Promise<AlertRule> {
+    const response = await this.client.post('/alert-rules', payload);
+    return response.data.data;
+  }
+
+  async deleteAlertRule(ruleId: string): Promise<void> {
+    await this.client.delete(`/alert-rules/${ruleId}`);
+  }
+
+  async testNotification(payload: {
+    channel: string;
+    title?: string;
+    message?: string;
+    webhook_url?: string;
+    channel_name?: string;
+    email?: string;
+  }) {
+    const response = await this.client.post('/notifications/test', payload);
+    return response.data.data;
+  }
+
+  async getNotificationHistory(): Promise<NotificationHistoryEntry[]> {
+    const response = await this.client.get('/notifications/history');
+    return response.data.data;
   }
 }
 

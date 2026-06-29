@@ -89,6 +89,8 @@ class FrontendStack(Stack):
                         f"https://cognito-identity.{self.region}.amazonaws.com "
                         f"https://sts.{self.region}.amazonaws.com "
                         f"https://*.execute-api.{self.region}.amazonaws.com "
+                        "https://*.s3.amazonaws.com "
+                        f"https://*.s3.{self.region}.amazonaws.com "
                         f"wss://*.execute-api.{self.region}.amazonaws.com; "
                         "font-src 'self' data:; "
                         "img-src 'self' data: https:;"

@@ -70,6 +70,21 @@ function buildRoutingReason(message: string, agentHint: string): string {
   return `${agentHint} domain query`;
 }
 
+function toFriendlyChatError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error || '');
+  const lower = message.toLowerCase();
+  if (lower.includes('timed out')) {
+    return 'The assistant took too long to respond. Please retry in a moment.';
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized')) {
+    return 'Your session needs attention. Please sign in again and retry.';
+  }
+  if (lower.includes('streaming failed') || lower.includes('backend is not responding')) {
+    return 'The assistant service is temporarily unavailable. Please try again shortly.';
+  }
+  return 'The assistant could not complete this request right now. Please try again.';
+}
+
 function MainAppPage() {
   const {
     messages, inputValue, isLoading, conversationId,
@@ -286,7 +301,7 @@ function MainAppPage() {
       clearStreaming();
       const errorMessage: ChatMessage = {
         id: (Date.now() + 1).toString(),
-        content: `Error: ${error.message || 'Failed to get response'}`,
+        content: toFriendlyChatError(error),
         sender: 'agent',
         agentType: 'Error',
         timestamp: new Date(),

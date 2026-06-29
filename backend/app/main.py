@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from app.core.config import settings
+from app.core.workspace_context import get_workspace_context
 from app.api import routes
 import logging
 
@@ -72,6 +73,27 @@ app.add_middleware(
 )
 
 
+class AccountContextMiddleware(BaseHTTPMiddleware):
+    """Bind the selected workspace account to every request.
+
+    The frontend sends the sanitized account identifier as `account_name`
+    query params on normal API requests and still includes it directly in chat
+    payloads. Query params avoid custom-header CORS preflight failures on API
+    Gateway while still letting every request target the selected customer
+    workspace instead of silently falling back to the default MSP account.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        workspace = get_workspace_context()
+        selected_account = (request.query_params.get("account_name") or "").strip()
+        if selected_account and selected_account != "default":
+            if not workspace.set_current_account(selected_account):
+                workspace.set_account_reference(selected_account)
+        else:
+            workspace.clear_context()
+        return await call_next(request)
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Append hardened security headers to every outbound HTTP response.
 
@@ -111,6 +133,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+app.add_middleware(AccountContextMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
 # Include API routes
@@ -161,6 +184,12 @@ async def startup_event():
     logger.info(f"Region: {settings.AWS_REGION}")
     logger.info(f"Cognito User Pool: {settings.COGNITO_USER_POOL_ID}")
     logger.info(f"Model: {settings.MODEL}")
+    if settings.SUPERVISOR_RUNTIME_ARN and "supervisor-placeholder" in settings.SUPERVISOR_RUNTIME_ARN:
+        logger.warning(
+            "SUPERVISOR_RUNTIME_ARN is still pointing at supervisor-placeholder. "
+            "Dynamic runtime resolution will be used as a fallback, but the backend stack should be redeployed "
+            "with the real supervisor runtime ARN."
+        )
 
     # PRELOAD MCP clients at startup for fast first response
     try:

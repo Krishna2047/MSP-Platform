@@ -1,0 +1,8 @@
+# Daily billing sync (yesterday's data)
+0 2 * * * cd /opt/msp-assistant && /opt/msp-assistant/.venv/bin/python scripts/billing_automation_runner.py daily-sync >> /var/log/msp-billing-sync.log 2>&1
+
+# Mid-month consolidated export (14th)
+10 2 14 * * cd /opt/msp-assistant && /opt/msp-assistant/.venv/bin/python scripts/billing_automation_runner.py generate-report --format xlsx --name "Mid-Month AWS Billing Report" >> /var/log/msp-billing-report.log 2>&1
+
+# Month-end consolidated export
+20 2 28-31 * * cd /opt/msp-assistant && /opt/msp-assistant/.venv/bin/python scripts/billing_automation_runner.py generate-report --format xlsx --name "Month-End AWS Billing Report" >> /var/log/msp-billing-report.log 2>&1

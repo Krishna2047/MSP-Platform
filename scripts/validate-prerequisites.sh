@@ -47,18 +47,33 @@ if ! command -v docker &> /dev/null; then
 fi
 echo "✓ Docker installed"
 
-# Node.js
+# Node.js / npm
 if ! command -v node &> /dev/null; then
     echo "❌ Node.js not found"
+    exit 1
+fi
+if ! command -v npm &> /dev/null; then
+    echo "❌ npm not found"
     exit 1
 fi
 echo "✓ Node.js installed"
 
 # Python 3.11
+if ! command -v python3 &> /dev/null; then
+    echo "❌ python3 not found"
+    exit 1
+fi
 if ! python3 --version | grep -q "3.11"; then
     echo "⚠️  Python 3.11 recommended"
 fi
 echo "✓ Python installed"
+
+# pip
+if ! command -v pip &> /dev/null; then
+    echo "❌ pip not found"
+    exit 1
+fi
+echo "✓ pip installed"
 
 # CDK
 if ! command -v cdk &> /dev/null; then
@@ -74,10 +89,24 @@ if ! command -v agentcore &> /dev/null; then
 fi
 echo "✓ AgentCore CLI installed"
 
+# jq
+if ! command -v jq &> /dev/null; then
+    echo "❌ jq not found"
+    exit 1
+fi
+echo "✓ jq installed"
+
+# openssl
+if ! command -v openssl &> /dev/null; then
+    echo "❌ openssl not found"
+    exit 1
+fi
+echo "✓ openssl installed"
+
 # Bedrock model access
 REGION=${1:-us-east-1}
 echo "Checking Bedrock model access..."
-if ! aws bedrock list-foundation-models --region $REGION --query "modelSummaries[?modelId=='us.anthropic.claude-3-7-sonnet-20250219-v1:0'].modelId" --output text | grep -q "claude"; then
+if ! aws bedrock list-foundation-models --region "$REGION" --query "modelSummaries[?modelId=='us.anthropic.claude-3-7-sonnet-20250219-v1:0'].modelId" --output text | grep -q "claude"; then
     echo "⚠️  Claude Sonnet model access required"
     echo "   Enable at: https://console.aws.amazon.com/bedrock/home?region=$REGION#/modelaccess"
 fi

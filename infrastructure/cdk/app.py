@@ -34,6 +34,7 @@ Context variables (passed via --context or cdk.json):
 
 Deploy: cdk deploy --all
 """
+import os
 import aws_cdk as cdk
 from stacks.backend_stack import BackendStack
 from stacks.agentcore_stack import AgentCoreStack
@@ -42,15 +43,39 @@ from stacks.frontend_stack import FrontendStack
 app = cdk.App()
 
 # Get config
-env = cdk.Environment(
-    account=app.node.try_get_context("account"),
-    region=app.node.try_get_context("region") or "us-east-1"
+resolved_account = (
+    app.node.try_get_context("account")
+    or os.getenv("CDK_DEFAULT_ACCOUNT")
+    or os.getenv("AWS_ACCOUNT_ID")
 )
+resolved_region = (
+    app.node.try_get_context("region")
+    or os.getenv("CDK_DEFAULT_REGION")
+    or os.getenv("AWS_DEFAULT_REGION")
+    or os.getenv("AWS_REGION")
+    or "ap-northeast-2"
+)
+
+env = cdk.Environment(
+    account=resolved_account,
+    region=resolved_region,
+)
+
+bootstrap_qualifier = (
+    app.node.try_get_context("bootstrap_qualifier")
+    or os.getenv("CDK_BOOTSTRAP_QUALIFIER")
+    or "msp2026"
+)
+
+
+def stack_synthesizer() -> cdk.DefaultStackSynthesizer:
+    return cdk.DefaultStackSynthesizer(qualifier=bootstrap_qualifier)
 
 # 1. AgentCore Infrastructure
 agentcore_stack = AgentCoreStack(
     app, "MSPAssistantAgentCoreStack",
     env=env,
+    synthesizer=stack_synthesizer(),
     description="AgentCore Runtime, Gateway, Memory, Identity, Policy, Observability (uksb-lfevfsxkwc)(tag:agentcore)"
 )
 
@@ -59,6 +84,7 @@ backend_stack = BackendStack(
     app, "MSPAssistantBackendStack",
     agentcore_resources=agentcore_stack.resources,
     env=env,
+    synthesizer=stack_synthesizer(),
     description="FastAPI on ECS Fargate with ALB and API Gateway (uksb-lfevfsxkwc)(tag:backend)"
 )
 backend_stack.add_dependency(agentcore_stack)
@@ -70,6 +96,7 @@ frontend_stack = FrontendStack(
     alb_dns=app.node.try_get_context("alb_dns") or "",
     cognito_config=backend_stack.cognito_config,
     env=env,
+    synthesizer=stack_synthesizer(),
     description="React SPA on S3 with CloudFront CDN (uksb-lfevfsxkwc)(tag:frontend)"
 )
 frontend_stack.add_dependency(backend_stack)

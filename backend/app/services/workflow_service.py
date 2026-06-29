@@ -300,7 +300,7 @@ class WorkflowService:
                 )
             
             # Execute appropriate step
-            if step_type == "jira":
+            if step_type in {"jira", "youtrack"}:
                 # Pass CloudWatch response (not user query) for rich ticket description
                 cloudwatch_response = workflow_item.get("cloudwatch_response", query)
                 result = await workflow_graph.approve_workflow(workflow_id, query, account_name, step_results, cloudwatch_response=cloudwatch_response, session_id=session_id)
@@ -310,8 +310,8 @@ class WorkflowService:
                     "success": result.get("success", True),
                     "result": result.get("response", ""),
                     "next_approval": "kb_search",
-                    "step_name": step_names.get(step_type, step_type),
-                    "step_type": step_type
+                    "step_name": step_names.get("youtrack", step_type),
+                    "step_type": "youtrack"
                 }
                 
             elif step_type == "kb_search":

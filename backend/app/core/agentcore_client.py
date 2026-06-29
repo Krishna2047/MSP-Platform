@@ -32,6 +32,7 @@ import uuid
 import logging
 import asyncio
 import threading
+import os
 from typing import Dict, Any, List, Optional, AsyncGenerator
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
@@ -73,6 +74,66 @@ class AgentCoreClient:
         
         self.runtime_client = boto3.client('bedrock-agentcore', region_name=region, config=client_config)
         self.control_client = boto3.client('bedrock-agentcore-control', region_name=region, config=client_config)
+        self._resolved_runtime_arns: Dict[str, str] = {}
+        self._runtime_resolution_lock = threading.Lock()
+
+    def _resolve_runtime_arn_sync(self, runtime_arn: str, force_refresh: bool = False) -> str:
+        """Resolve placeholder or stale supervisor runtime ARNs to the active runtime."""
+        if not runtime_arn:
+            return runtime_arn
+
+        with self._runtime_resolution_lock:
+            cached = self._resolved_runtime_arns.get(runtime_arn)
+            if cached:
+                return cached
+
+        supervisor_name = os.getenv("SUPERVISOR_RUNTIME_NAME", "msp_supervisor_agent")
+        needs_lookup = force_refresh or (
+            "supervisor-placeholder" in runtime_arn
+            or runtime_arn.endswith("/DEFAULT")
+            or runtime_arn.endswith(":DEFAULT")
+        )
+
+        if not needs_lookup:
+            with self._runtime_resolution_lock:
+                self._resolved_runtime_arns[runtime_arn] = runtime_arn
+            return runtime_arn
+
+        logger.warning(
+            "Resolving supervisor runtime ARN dynamically because configured ARN is not usable: %s",
+            runtime_arn,
+        )
+
+        response = self.control_client.list_agent_runtimes(maxResults=100)
+        runtimes = response.get("agentRuntimes", [])
+
+        exact_match = None
+        prefix_match = None
+        fallback_match = None
+
+        for runtime in runtimes:
+            name = runtime.get("agentRuntimeName") or ""
+            arn = runtime.get("agentRuntimeArn") or ""
+            if not arn:
+                continue
+            if name == supervisor_name:
+                exact_match = arn
+                break
+            if name.startswith(f"{supervisor_name}-") and not prefix_match:
+                prefix_match = arn
+            if "supervisor" in name.lower() and not fallback_match:
+                fallback_match = arn
+
+        resolved = exact_match or prefix_match or fallback_match
+        if not resolved:
+            logger.error("No active supervisor runtime found while resolving %s", runtime_arn)
+            return runtime_arn
+
+        with self._runtime_resolution_lock:
+            self._resolved_runtime_arns[runtime_arn] = resolved
+
+        logger.info("Resolved supervisor runtime ARN: %s -> %s", runtime_arn, resolved)
+        return resolved
     
     async def invoke_runtime(
         self,
@@ -140,19 +201,53 @@ class AgentCoreClient:
             session_id = str(uuid.uuid4())
 
         try:
+            loop = asyncio.get_event_loop()
+            resolved_runtime_arn = await loop.run_in_executor(
+                None,
+                lambda: self._resolve_runtime_arn_sync(runtime_arn)
+            )
             payload_bytes = json.dumps(payload).encode('utf-8')
 
             # Blocking boto3 call must run in executor to not block event loop
-            loop = asyncio.get_event_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: self.runtime_client.invoke_agent_runtime(
-                    agentRuntimeArn=runtime_arn,
-                    runtimeSessionId=session_id,
-                    payload=payload_bytes,
-                    qualifier='DEFAULT'
+            try:
+                response = await loop.run_in_executor(
+                    None,
+                    lambda: self.runtime_client.invoke_agent_runtime(
+                        agentRuntimeArn=resolved_runtime_arn,
+                        runtimeSessionId=session_id,
+                        payload=payload_bytes,
+                        qualifier='DEFAULT'
+                    )
                 )
-            )
+            except ClientError as exc:
+                error_code = exc.response.get("Error", {}).get("Code", "")
+                error_message = exc.response.get("Error", {}).get("Message", "")
+                should_retry = error_code == "ResourceNotFoundException"
+                if should_retry and resolved_runtime_arn == runtime_arn:
+                    logger.warning(
+                        "Runtime invoke failed with ResourceNotFoundException; retrying after runtime refresh. "
+                        "Runtime=%s Error=%s",
+                        runtime_arn,
+                        error_message,
+                    )
+                    refreshed_runtime_arn = await loop.run_in_executor(
+                        None,
+                        lambda: self._resolve_runtime_arn_sync(runtime_arn, force_refresh=True)
+                    )
+                    if refreshed_runtime_arn and refreshed_runtime_arn != runtime_arn:
+                        response = await loop.run_in_executor(
+                            None,
+                            lambda: self.runtime_client.invoke_agent_runtime(
+                                agentRuntimeArn=refreshed_runtime_arn,
+                                runtimeSessionId=session_id,
+                                payload=payload_bytes,
+                                qualifier='DEFAULT'
+                            )
+                        )
+                    else:
+                        raise
+                else:
+                    raise
 
             content_type = response.get("contentType", "")
 

@@ -106,6 +106,15 @@ class SecretsCredentialManager:
             - (False, error_message) if failed with detailed error
         """
         try:
+            existing_secret: Dict[str, Any] = {}
+            secret_name = f"msp-credentials/{account_name}"
+            try:
+                existing_response = self._secrets_client.get_secret_value(SecretId=secret_name)
+                existing_secret = json.loads(existing_response['SecretString'])
+            except ClientError as exc:
+                if exc.response.get('Error', {}).get('Code') != 'ResourceNotFoundException':
+                    raise
+
             # Generate default values if not provided
             if not role_name:
                 clean_name = account_name.replace(' ', '').replace('-', '').replace('_', '')
@@ -137,16 +146,18 @@ class SecretsCredentialManager:
                 "aws_session_token": credentials['SessionToken'],
                 "expires_at": credentials['Expiration'].isoformat(),
                 "account_id": customer_account_id,
-                "customer_name": account_name,
+                "customer_name": existing_secret.get("customer_name", account_name),
                 "role_arn": role_arn,
                 "role_name": role_name,
                 "external_id": external_id,
-                "generated_at": datetime.now().isoformat()
+                "generated_at": datetime.now().isoformat(),
+                "description": existing_secret.get("description", ""),
+                "status": "active",
+                "created_at": existing_secret.get("created_at"),
+                "updated_at": datetime.now().isoformat(),
             }
             
             # Store in Secrets Manager (account_name already sanitized from frontend)
-            secret_name = f"msp-credentials/{account_name}"
-            
             try:
                 # Try to update existing secret
                 self._secrets_client.update_secret(

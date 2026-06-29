@@ -57,6 +57,8 @@ from aws_cdk import (
     aws_apigateway as apigw,
     aws_elasticloadbalancingv2 as elbv2,
     aws_dynamodb as dynamodb,
+    aws_elasticache as elasticache,
+    aws_s3 as s3,
     CfnOutput, Duration, RemovalPolicy
 )
 from aws_solutions_constructs.aws_alb_fargate import AlbToFargate
@@ -159,6 +161,69 @@ class BackendStack(Stack):
             resources=["*"]
         ))
 
+        # Cost Explorer, anomaly detection, and forecast APIs
+        task_role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.ALLOW,
+            actions=[
+                "ce:GetCostAndUsage",
+                "ce:GetCostForecast",
+                "ce:GetDimensionValues",
+                "ce:GetReservationCoverage",
+                "ce:GetReservationUtilization",
+                "ce:GetSavingsPlansCoverage",
+                "ce:GetSavingsPlansUtilization",
+                "ce:GetSavingsPlansPurchaseRecommendation",
+                "ce:GetRightsizingRecommendation",
+                "ce:GetUsageForecast",
+                "ce:GetCostCategories",
+                "ce:ListCostCategoryDefinitions",
+                "ce:GetAnomalies",
+                "ce:GetAnomalyMonitors",
+                "ce:GetAnomalySubscriptions",
+                "ce:GetTags",
+            ],
+            resources=["*"]
+        ))
+
+        # Billing and organization metadata required for multi-account reporting
+        task_role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.ALLOW,
+            actions=[
+                "organizations:ListAccounts",
+                "organizations:DescribeOrganization",
+                "organizations:ListTagsForResource",
+                "billing:GetBillingData",
+                "billing:ListBillingViews",
+                "aws-portal:ViewBilling",
+            ],
+            resources=["*"]
+        ))
+
+        # Low-cost billing/reporting pipeline:
+        # - real Cost Explorer APIs for analytics/forecast/filtering
+        # - local materialized daily sync + generated exports on EC2/ECS storage
+        # - optional S3 artifact storage for completed reports
+        # Athena/Glue are intentionally excluded to avoid unnecessary query/catalog costs.
+        task_role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.ALLOW,
+            actions=[
+                "s3:GetObject",
+                "s3:ListBucket",
+                "s3:PutObject",
+            ],
+            resources=["*"]
+        ))
+
+        # CloudWatch metrics for health, anomaly, and dashboard enrichment
+        task_role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.ALLOW,
+            actions=[
+                "cloudwatch:GetMetricData",
+                "cloudwatch:ListMetrics",
+            ],
+            resources=["*"]
+        ))
+
         # Secrets Manager (customer account credentials under msp-credentials/ prefix)
         task_role.add_to_policy(iam.PolicyStatement(
             effect=iam.Effect.ALLOW,
@@ -174,8 +239,35 @@ class BackendStack(Stack):
         ))
         
         # 4. Cognito User Pool (create before ECS so we can pass IDs to container)
-        user_pool = cognito.UserPool(self, "UserPool",
-            user_pool_name="msp-assistant-users",
+        # V2 logical IDs / names intentionally force clean replacement of Cognito
+        # resources after the previous pool drifted into an inconsistent state.
+        infracost_upload_bucket = s3.Bucket(self, "InfracostUploadBucket",
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            cors=[s3.CorsRule(
+                allowed_headers=["*"],
+                allowed_methods=[s3.HttpMethods.PUT, s3.HttpMethods.GET, s3.HttpMethods.HEAD],
+                allowed_origins=["*"],
+                exposed_headers=["ETag"],
+                max_age=3600,
+            )],
+            auto_delete_objects=True,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        infracost_upload_bucket.grant_read_write(task_role)
+
+        monitoring_state_bucket = s3.Bucket(self, "MonitoringStateBucket",
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            auto_delete_objects=True,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        monitoring_state_bucket.grant_read_write(task_role)
+
+        user_pool = cognito.UserPool(self, "UserPoolV2",
+            user_pool_name="msp-assistant-users-v2",
             self_sign_up_enabled=False,
             sign_in_aliases=cognito.SignInAliases(email=True),
             password_policy=cognito.PasswordPolicy(
@@ -189,7 +281,7 @@ class BackendStack(Stack):
             account_recovery=cognito.AccountRecovery.EMAIL_ONLY
         )
         
-        user_pool_client = user_pool.add_client("WebClient",
+        user_pool_client = user_pool.add_client("WebClientV2",
             auth_flows=cognito.AuthFlow(
                 user_password=True,  # Allow plaintext auth (fallback)
                 user_srp=True        # Allow SRP auth (secure, SDK default)
@@ -201,7 +293,7 @@ class BackendStack(Stack):
         )
         
         # M2M OAuth: Resource server + client for Gateway→MCP authentication
-        resource_server = user_pool.add_resource_server("MCPResourceServer",
+        resource_server = user_pool.add_resource_server("MCPResourceServerV2",
             identifier="mcp-server",
             scopes=[cognito.ResourceServerScope(
                 scope_name="invoke",
@@ -209,7 +301,7 @@ class BackendStack(Stack):
             )]
         )
         
-        m2m_client = user_pool.add_client("M2MClient",
+        m2m_client = user_pool.add_client("M2MClientV2",
             generate_secret=True,
             o_auth=cognito.OAuthSettings(
                 flows=cognito.OAuthFlows(client_credentials=True),
@@ -221,9 +313,9 @@ class BackendStack(Stack):
         m2m_client.node.add_dependency(resource_server)
         
         # Add Cognito domain for OAuth token endpoint
-        user_pool_domain = user_pool.add_domain("CognitoDomain",
+        user_pool_domain = user_pool.add_domain("CognitoDomainV2",
             cognito_domain=cognito.CognitoDomainOptions(
-                domain_prefix=f"msp-assistant-{self.account}"
+                domain_prefix=f"msp-assistant-v2-{self.account}"
             )
         )
         
@@ -255,11 +347,14 @@ class BackendStack(Stack):
                     
                     # DynamoDB for async chat state
                     "CHAT_REQUESTS_TABLE": chat_table.table_name,
+                    "INFRACOST_UPLOAD_BUCKET": infracost_upload_bucket.bucket_name,
+                    "PLATFORM_ADMIN_STORE_S3_BUCKET": monitoring_state_bucket.bucket_name,
+                    "MONITORING_STORE_S3_BUCKET": monitoring_state_bucket.bucket_name,
+                    "NOTIFICATION_STORE_S3_BUCKET": monitoring_state_bucket.bucket_name,
                     
                     # Bedrock Configuration (for Runtime agents)
                     "MODEL": os.getenv('MODEL', 'global.anthropic.claude-sonnet-4-20250514-v1:0'),
                     "BEDROCK_KNOWLEDGE_BASE_ID": os.getenv('BEDROCK_KNOWLEDGE_BASE_ID', ''),
-                    
                     # Agent Prompts (for Runtime agents) - multi-line strings from config_loader.py
                     "CLOUDWATCH_PROMPT": os.getenv('CLOUDWATCH_PROMPT', 'You are an expert AWS CloudWatch assistant.'),
                     "KNOWLEDGEBASE_PROMPT": os.getenv('KNOWLEDGEBASE_PROMPT', 'You are a fast API Gateway troubleshooting specialist.'),
@@ -324,6 +419,171 @@ class BackendStack(Stack):
             scale_out_cooldown=Duration.seconds(60),
         )
 
+        # Shared 12-hour cost query cache for expensive Cost Explorer calls.
+        # The backend still has an in-memory fallback, so local/dev runs do not
+        # require Redis, but deployed ECS tasks share this private cache.
+        cost_cache_sg = ec2.SecurityGroup(self, "CostQueryCacheSecurityGroup",
+            vpc=alb_fargate.vpc,
+            description="Private Redis cache for cost intelligence query results",
+            allow_all_outbound=True,
+        )
+        cost_cache_sg.add_ingress_rule(
+            peer=ec2.Peer.ipv4(alb_fargate.vpc.vpc_cidr_block),
+            connection=ec2.Port.tcp(6379),
+            description="Allow backend tasks in the VPC to reach Redis",
+        )
+        cost_cache_subnets = alb_fargate.vpc.select_subnets(
+            subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
+        ).subnets
+        cost_cache_subnet_group = elasticache.CfnSubnetGroup(self, "CostQueryCacheSubnetGroup",
+            description="Private subnets for the MSP cost query Redis cache",
+            subnet_ids=[subnet.subnet_id for subnet in cost_cache_subnets],
+        )
+        cost_query_cache = elasticache.CfnCacheCluster(self, "CostQueryCache",
+            engine="redis",
+            cache_node_type="cache.t4g.micro",
+            num_cache_nodes=1,
+            port=6379,
+            cache_subnet_group_name=cost_cache_subnet_group.ref,
+            vpc_security_group_ids=[cost_cache_sg.security_group_id],
+        )
+        cost_query_cache.add_dependency(cost_cache_subnet_group)
+        alb_fargate.service.task_definition.default_container.add_environment(
+            "REDIS_HOST",
+            cost_query_cache.attr_redis_endpoint_address,
+        )
+        alb_fargate.service.task_definition.default_container.add_environment(
+            "REDIS_PORT",
+            cost_query_cache.attr_redis_endpoint_port,
+        )
+        alb_fargate.service.task_definition.default_container.add_environment(
+            "COST_QUERY_CACHE_TTL_SECONDS",
+            "43200",
+        )
+
+        monitoring_instance_role = iam.Role(self, "MonitoringWorkerRole",
+            assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
+            description="Role for the central EC2 cron worker that runs 24/7 monitoring"
+        )
+        monitoring_instance_role.add_managed_policy(
+            iam.ManagedPolicy.from_aws_managed_policy_name("AmazonSSMManagedInstanceCore")
+        )
+        monitoring_instance_role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.ALLOW,
+            actions=["sts:GetCallerIdentity", "sts:AssumeRole"],
+            resources=["*"]
+        ))
+        monitoring_instance_role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.ALLOW,
+            actions=[
+                "ce:GetCostAndUsage",
+                "ce:GetCostForecast",
+                "ce:GetDimensionValues",
+                "ce:GetReservationCoverage",
+                "ce:GetReservationUtilization",
+                "ce:GetSavingsPlansCoverage",
+                "ce:GetSavingsPlansUtilization",
+                "ce:GetSavingsPlansPurchaseRecommendation",
+                "ce:GetRightsizingRecommendation",
+                "ce:GetUsageForecast",
+                "ce:GetCostCategories",
+                "ce:ListCostCategoryDefinitions",
+                "ce:GetAnomalies",
+                "ce:GetAnomalyMonitors",
+                "ce:GetAnomalySubscriptions",
+                "ce:GetTags",
+                "organizations:ListAccounts",
+                "organizations:DescribeOrganization",
+                "organizations:ListTagsForResource",
+                "billing:GetBillingData",
+                "billing:ListBillingViews",
+                "aws-portal:ViewBilling",
+                "cloudwatch:DescribeAlarms",
+                "cloudwatch:DescribeAlarmsForMetric",
+                "cloudwatch:GetMetricData",
+                "cloudwatch:GetMetricStatistics",
+                "cloudwatch:ListMetrics",
+                "cloudtrail:LookupEvents",
+                "ec2:DescribeInstances",
+                "ec2:DescribeInstanceStatus",
+                "ec2:DescribeSecurityGroups",
+                "rds:DescribeDBInstances",
+                "ecs:ListClusters",
+                "ecs:ListServices",
+                "ecs:DescribeServices",
+                "ecs:DescribeTasks",
+                "elasticloadbalancing:DescribeLoadBalancers",
+                "elasticloadbalancing:DescribeTargetGroups",
+                "elasticloadbalancing:DescribeTargetHealth",
+                "guardduty:ListDetectors",
+                "guardduty:ListFindings",
+                "guardduty:GetFindings",
+                "securityhub:GetFindings",
+                "securityhub:GetEnabledStandards",
+                "securityhub:DescribeStandards",
+                "securityhub:DescribeStandardsControls",
+                "inspector2:ListFindings",
+                "logs:DescribeLogGroups",
+                "logs:DescribeLogStreams",
+                "logs:DescribeQueryDefinitions",
+                "logs:GetLogEvents",
+                "logs:FilterLogEvents",
+                "logs:GetLogGroupFields",
+                "logs:GetLogRecord",
+                "logs:StartQuery",
+                "logs:StopQuery",
+                "logs:GetQueryResults",
+                "s3:ListAllMyBuckets",
+                "s3:GetBucketPolicyStatus",
+                "s3:GetBucketEncryption",
+                "budgets:ViewBudget",
+                "budgets:DescribeBudgets",
+                "budgets:DescribeBudget",
+                "tag:GetResources",
+                "tag:GetTagKeys",
+                "secretsmanager:GetSecretValue",
+                "secretsmanager:DescribeSecret",
+                "secretsmanager:ListSecrets",
+                "ecr:GetAuthorizationToken",
+            ],
+            resources=["*"]
+        ))
+        monitoring_state_bucket.grant_read_write(monitoring_instance_role)
+        infracost_upload_bucket.grant_read(monitoring_instance_role)
+        ecr_repo.grant_pull(monitoring_instance_role)
+
+        monitoring_sg = ec2.SecurityGroup(self, "MonitoringWorkerSecurityGroup",
+            vpc=alb_fargate.vpc,
+            description="Security group for MSP monitoring worker EC2",
+            allow_all_outbound=True,
+        )
+
+        monitoring_user_data = ec2.UserData.for_linux()
+        monitoring_user_data.add_commands(
+            "set -euxo pipefail",
+            "dnf update -y",
+            "dnf install -y docker cronie jq awscli",
+            "systemctl enable --now docker",
+            "systemctl enable --now crond",
+            "mkdir -p /opt/msp-monitoring",
+            f"cat > /opt/msp-monitoring/worker.env <<'EOF'\nAWS_REGION={self.region}\nCOGNITO_USER_POOL_ID={user_pool.user_pool_id}\nCOGNITO_CLIENT_ID={user_pool_client.user_pool_client_id}\nFRONTEND_URL={os.getenv('FRONTEND_URL', '')}\nMODEL={os.getenv('MODEL', 'global.anthropic.claude-sonnet-4-20250514-v1:0')}\nINFRACOST_UPLOAD_BUCKET={infracost_upload_bucket.bucket_name}\nPLATFORM_ADMIN_STORE_S3_BUCKET={monitoring_state_bucket.bucket_name}\nPLATFORM_ADMIN_STORE_S3_KEY=platform-admin/platform_admin_store.json\nMONITORING_STORE_S3_BUCKET={monitoring_state_bucket.bucket_name}\nMONITORING_STORE_S3_KEY=monitoring/monitoring_store.json\nNOTIFICATION_STORE_S3_BUCKET={monitoring_state_bucket.bucket_name}\nNOTIFICATION_STORE_S3_KEY=notifications/notification_store.json\nMONITORING_WORKER_NAME=msp-monitoring-worker\nEOF",
+            f"cat > /opt/msp-monitoring/run-monitoring.sh <<'EOF'\n#!/bin/bash\nset -euo pipefail\nAWS_REGION={self.region}\nACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text --region \"$AWS_REGION\")\nECR_REGISTRY=\"$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com\"\nIMAGE_URI=\"{ecr_repo.repository_uri}:latest\"\naws ecr get-login-password --region \"$AWS_REGION\" | docker login --username AWS --password-stdin \"$ECR_REGISTRY\" >/dev/null 2>&1\n/usr/bin/docker pull \"$IMAGE_URI\" >/dev/null 2>&1 || true\n/usr/bin/docker run --rm --network host --env-file /opt/msp-monitoring/worker.env \"$IMAGE_URI\" python /app/scripts/monitoring_runner.py run-due >> /var/log/msp-monitoring.log 2>&1\nEOF",
+            "chmod +x /opt/msp-monitoring/run-monitoring.sh",
+            "(crontab -l 2>/dev/null | grep -v '/opt/msp-monitoring/run-monitoring.sh' || true; echo '*/5 * * * * /opt/msp-monitoring/run-monitoring.sh') | crontab -",
+            "/opt/msp-monitoring/run-monitoring.sh || true",
+        )
+
+        monitoring_instance = ec2.Instance(self, "MonitoringWorkerInstance",
+            vpc=alb_fargate.vpc,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+            security_group=monitoring_sg,
+            role=monitoring_instance_role,
+            instance_type=ec2.InstanceType("t3.micro"),
+            machine_image=ec2.MachineImage.latest_amazon_linux2023(cpu_type=ec2.AmazonLinuxCpuType.X86_64),
+            user_data=monitoring_user_data,
+            require_imdsv2=True,
+        )
+
         # 6. API Gateway with Cognito Authorizer
         # CORS: include localhost for dev + CloudFront URL if already known from a prior deployment.
         # On first deploy FRONTEND_URL is empty; deploy.sh step 11 updates Gateway Responses via AWS CLI.
@@ -343,7 +603,7 @@ class BackendStack(Stack):
             default_cors_preflight_options=apigw.CorsOptions(
                 allow_origins=allowed_origins,
                 allow_methods=apigw.Cors.ALL_METHODS,
-                allow_headers=["Content-Type", "Authorization", "X-Amzn-Trace-Id", "Cache-Control"],
+                allow_headers=["Content-Type", "Authorization", "X-Amzn-Trace-Id", "Cache-Control", "X-Workspace-Account"],
                 allow_credentials=True,  # Required for Cognito authentication
                 max_age=Duration.seconds(600)
             ),
@@ -510,7 +770,7 @@ class BackendStack(Stack):
         acao_origin = f"'{frontend_url}'" if frontend_url and frontend_url.startswith('https://') else "'http://localhost:5173'"
         cors_headers = {
             "Access-Control-Allow-Origin": acao_origin,
-            "Access-Control-Allow-Headers": "'Content-Type,Authorization,X-Amzn-Trace-Id,Cache-Control'",
+            "Access-Control-Allow-Headers": "'Content-Type,Authorization,X-Amzn-Trace-Id,Cache-Control,X-Workspace-Account'",
             "Access-Control-Allow-Methods": "'OPTIONS,GET,PUT,POST,DELETE,PATCH,HEAD'",
             "Access-Control-Allow-Credentials": "'true'"  # Required for authentication
         }
@@ -558,3 +818,6 @@ class BackendStack(Stack):
         CfnOutput(self, "ECSClusterName", value=alb_fargate.service.cluster.cluster_name)
         CfnOutput(self, "ECSServiceName", value=alb_fargate.service.service_name)
         CfnOutput(self, "ChatRequestsTableName", value=chat_table.table_name)
+        CfnOutput(self, "InfracostUploadBucketName", value=infracost_upload_bucket.bucket_name)
+        CfnOutput(self, "MonitoringStateBucketName", value=monitoring_state_bucket.bucket_name)
+        CfnOutput(self, "MonitoringWorkerInstanceId", value=monitoring_instance.instance_id)

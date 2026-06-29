@@ -118,6 +118,23 @@ def append_streaming_event(request_id: str, event: Dict[str, Any]) -> None:
         logger.warning(f"Failed to append streaming event for {request_id}: {e}")
 
 
+def append_streaming_events(request_id: str, events: list[Dict[str, Any]]) -> None:
+    """Append multiple SSE event dicts to the DynamoDB streaming_events list."""
+    if not events:
+        return
+    try:
+        _table.update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET streaming_events = list_append(if_not_exists(streaming_events, :empty), :evt)",
+            ExpressionAttributeValues={
+                ":evt": events,
+                ":empty": [],
+            },
+        )
+    except Exception as e:
+        logger.warning(f"Failed to append streaming events for {request_id}: {e}")
+
+
 def set_streaming_content(request_id: str, content: str) -> None:
     """
     Overwrite the streaming_content field with accumulated response text.
@@ -213,13 +230,15 @@ async def get_progress_stream(request_id: str, user_id: str):
     import json as _json
 
     MAX_WAIT_SECONDS = 300  # 5 minutes max
-    POLL_INTERVAL = 0.3     # Poll every 300ms for smoother streaming
+    POLL_INTERVAL = 0.5     # Poll every 500ms to reduce DynamoDB read pressure
     HEARTBEAT_INTERVAL = 20.0  # SSE heartbeat cadence to prevent API Gateway 29s idle timeout
     elapsed = 0.0
     last_stage = None
     last_events_count = 0   # Track how many streaming_events we've already forwarded
     last_content_len = 0    # Track how many content chars we've already forwarded
     last_heartbeat = 0.0    # Track when we last sent an SSE heartbeat
+    current_agent = "supervisor"
+    is_reasoning = False
 
     while elapsed < MAX_WAIT_SECONDS:
         # SSE comment heartbeat — keeps the HTTP/1.1 connection alive through API Gateway's
@@ -229,7 +248,7 @@ async def get_progress_stream(request_id: str, user_id: str):
             yield ": heartbeat\n\n"
             last_heartbeat = elapsed
 
-        entry = get_request(request_id, user_id)
+        entry = get_request(request_id, user_id, include_streaming_events=True, include_streaming_content=True)
 
         if not entry:
             yield f"event: error\ndata: {_json.dumps({'message': 'Request not found or access denied'})}\n\n"
@@ -257,6 +276,11 @@ async def get_progress_stream(request_id: str, user_id: str):
                 # content chunks are forwarded separately via the streaming_content delta
                 # path below to avoid double-delivery.  content_meta events carry flags
                 # (e.g. is_reasoning) consumed internally to annotate the next delta.
+                if event_type == "agent_switch":
+                    current_agent = event_data.get("to_agent", current_agent)
+                elif event_type == "content_meta":
+                    is_reasoning = event_data.get("is_reasoning", False)
+
                 if event_type not in ("content", "content_meta"):
                     yield f"event: {event_type}\ndata: {_json.dumps(event_data)}\n\n"
             last_events_count = len(streaming_events)
@@ -269,18 +293,6 @@ async def get_progress_stream(request_id: str, user_id: str):
         if streaming_content and len(streaming_content) > last_content_len:
             delta = streaming_content[last_content_len:]
             last_content_len = len(streaming_content)
-            # Determine current agent from last agent_switch event
-            current_agent = "supervisor"
-            for evt in reversed(streaming_events):
-                if evt.get("event") == "agent_switch":
-                    current_agent = evt.get("data", {}).get("to_agent", "supervisor")
-                    break
-            # Determine reasoning flag from content_meta events
-            is_reasoning = False
-            for evt in reversed(streaming_events):
-                if evt.get("event") == "content_meta":
-                    is_reasoning = evt.get("data", {}).get("is_reasoning", False)
-                    break
             yield f"event: content\ndata: {_json.dumps({'text': delta, 'agent_type': current_agent, 'is_reasoning': is_reasoning})}\n\n"
 
         # Yield progress stage update if changed — but ONLY when no streaming_events
@@ -315,13 +327,26 @@ async def get_progress_stream(request_id: str, user_id: str):
     yield f"event: error\ndata: {_json.dumps({'message': 'Request timed out after 5 minutes'})}\n\n"
 
 
-def get_request(request_id: str, user_id: str) -> Optional[Dict]:
+def get_request(
+    request_id: str,
+    user_id: str,
+    include_streaming_events: bool = True,
+    include_streaming_content: bool = False,
+) -> Optional[Dict]:
     """
     Get request state from DynamoDB.
     Returns None if not found or wrong user (security check).
     """
     try:
-        resp = _table.get_item(Key={"request_id": request_id})
+        get_kwargs: Dict[str, Any] = {"Key": {"request_id": request_id}}
+        if not include_streaming_events and not include_streaming_content:
+            get_kwargs["ProjectionExpression"] = "request_id, user_id, #s, progress, result"
+            get_kwargs["ExpressionAttributeNames"] = {"#s": "status"}
+        elif not include_streaming_content:
+            get_kwargs["ProjectionExpression"] = "request_id, user_id, #s, progress, result, streaming_events"
+            get_kwargs["ExpressionAttributeNames"] = {"#s": "status"}
+
+        resp = _table.get_item(**get_kwargs)
         item = resp.get("Item")
         
         if not item:
@@ -333,6 +358,11 @@ def get_request(request_id: str, user_id: str) -> Optional[Dict]:
         
         # Convert Decimal types to float for JSON
         item = _decimal_to_float(item)
+
+        if not include_streaming_events:
+            item.pop("streaming_events", None)
+        if not include_streaming_content:
+            item.pop("streaming_content", None)
         
         # Compute elapsed time for processing requests
         if item["status"] == "processing" and "progress" in item:

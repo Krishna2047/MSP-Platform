@@ -77,8 +77,8 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
 
 export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccountModalProps) {
   const [step, setStep] = useState(1);
-  const [customerNameInput, setCustomerNameInput] = useState(''); // User input (original)
-  const [customerName, setCustomerName] = useState(''); // Sanitized name (used everywhere)
+  const [customerNameInput, setCustomerNameInput] = useState('');
+  const [accountKey, setAccountKey] = useState('');
   const [accountId, setAccountId] = useState('');
   const [description, setDescription] = useState('');
   const [roleName, setRoleName] = useState('');
@@ -109,7 +109,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
   const handleClose = () => {
     setStep(1);
     setCustomerNameInput('');
-    setCustomerName('');
+    setAccountKey('');
     setAccountId('');
     setDescription('');
     setRoleName('');
@@ -131,13 +131,11 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
         .replace(/[\s\-]+/g, '_')  // spaces and hyphens to underscores
         .replace(/[^a-z0-9_]/g, ''); // keep only letters, numbers, underscores
       
-      // Store sanitized name
-      setCustomerName(sanitized);
-      
       // Call backend to prepare account and get external_id/role_name
-      const result = await apiClient.prepareAccount(sanitized);
+      const result = await apiClient.prepareAccount(customerNameInput.trim());
       
       if (result.success) {
+        setAccountKey(result.account_name || sanitized);
         // Use backend-generated values (ensures consistency)
         setRoleName(result.role_name);
         setExternalId(result.external_id);
@@ -165,7 +163,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
     setIsLoading(true);
     try {
       const result = await apiClient.createAccount({
-        account_name: customerName,
+        account_name: customerNameInput.trim(),
         account_id: accountId,
         description: description || undefined
       });
@@ -213,43 +211,16 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
   ]
 }'`;
 
+  const attachReadOnlyAccessCommand = `aws iam attach-role-policy \\
+  --role-name ${roleName} \\
+  --policy-arn arn:aws:iam::aws:policy/ReadOnlyAccess`;
+
   const attachPolicyCommand = `aws iam put-role-policy \\
   --role-name ${roleName} \\
-  --policy-name MSPCrossAccountPolicy \\
+  --policy-name MSPCrossAccountReadOnlyAddOns \\
   --policy-document '{
   "Version": "2012-10-17",
   "Statement": [
-    {
-      "Sid": "CloudWatchReadOnly",
-      "Effect": "Allow",
-      "Action": [
-        "cloudwatch:DescribeAlarms",
-        "cloudwatch:DescribeAlarmsForMetric",
-        "cloudwatch:GetMetricData",
-        "cloudwatch:GetMetricStatistics",
-        "cloudwatch:ListMetrics",
-        "cloudwatch:GetDashboard",
-        "cloudwatch:ListDashboards"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "CloudWatchLogsReadOnly",
-      "Effect": "Allow",
-      "Action": [
-        "logs:DescribeLogGroups",
-        "logs:DescribeLogStreams",
-        "logs:DescribeQueryDefinitions",
-        "logs:GetLogEvents",
-        "logs:FilterLogEvents",
-        "logs:GetLogGroupFields",
-        "logs:GetLogRecord",
-        "logs:StartQuery",
-        "logs:StopQuery",
-        "logs:GetQueryResults"
-      ],
-      "Resource": "*"
-    },
     {
       "Sid": "SecurityHubAccess",
       "Effect": "Allow",
@@ -261,8 +232,21 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
         "securityhub:DescribeStandards",
         "securityhub:DescribeStandardsControls",
         "securityhub:ListSecurityControlDefinitions",
-        "securityhub:GetSecurityControlDefinition",
-        "securityhub:BatchUpdateFindings"
+        "securityhub:GetSecurityControlDefinition"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ThreatAndAuditReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "guardduty:ListDetectors",
+        "guardduty:ListFindings",
+        "guardduty:GetFindings",
+        "guardduty:GetDetector",
+        "inspector2:ListFindings",
+        "securityhub:DescribeHub",
+        "cloudtrail:LookupEvents"
       ],
       "Resource": "*"
     },
@@ -272,14 +256,39 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
       "Action": [
         "ce:GetCostAndUsage",
         "ce:GetCostForecast",
+        "ce:GetUsageForecast",
+        "ce:GetTags",
+        "ce:ListCostCategoryDefinitions",
         "ce:GetReservationUtilization",
+        "ce:GetReservationCoverage",
         "ce:GetSavingsPlansUtilization",
+        "ce:GetSavingsPlansCoverage",
         "ce:GetCostCategories",
         "ce:GetDimensionValues",
         "ce:GetRightsizingRecommendation",
         "ce:GetSavingsPlansPurchaseRecommendation",
         "ce:GetReservationPurchaseRecommendation",
-        "ce:GetAnomalies"
+        "ce:GetAnomalies",
+        "ce:GetAnomalyMonitors",
+        "ce:GetAnomalySubscriptions"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "BudgetsAndBillingMetadata",
+      "Effect": "Allow",
+      "Action": [
+        "budgets:ViewBudget",
+        "budgets:DescribeBudgets",
+        "budgets:DescribeBudget",
+        "budgets:DescribeNotificationsForBudget",
+        "budgets:DescribeSubscribersForNotification",
+        "billing:GetBillingData",
+        "billing:ListBillingViews",
+        "aws-portal:ViewBilling",
+        "organizations:ListAccounts",
+        "organizations:DescribeOrganization",
+        "organizations:ListTagsForResource"
       ],
       "Resource": "*"
     },
@@ -289,37 +298,23 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
       "Action": [
         "support:DescribeTrustedAdvisorChecks",
         "support:DescribeTrustedAdvisorCheckResult",
-        "support:DescribeTrustedAdvisorCheckSummaries",
-        "support:RefreshTrustedAdvisorCheck"
+        "support:DescribeTrustedAdvisorCheckSummaries"
       ],
       "Resource": "*"
     },
     {
-      "Sid": "EC2ReadOnly",
+      "Sid": "S3InventoryReadOnly",
       "Effect": "Allow",
       "Action": [
-        "ec2:DescribeInstances",
-        "ec2:DescribeInstanceStatus",
-        "ec2:DescribeRegions",
-        "ec2:DescribeAvailabilityZones"
+        "s3:ListAllMyBuckets",
+        "s3:GetBucketLocation",
+        "s3:GetBucketEncryption",
+        "s3:GetBucketPolicyStatus",
+        "s3:GetBucketAcl",
+        "s3:GetBucketPublicAccessBlock",
+        "s3:GetAccountPublicAccessBlock"
       ],
       "Resource": "*"
-    },
-    {
-      "Sid": "APIGatewayRemediation",
-      "Effect": "Allow",
-      "Action": [
-        "apigateway:GET",
-        "apigateway:PATCH",
-        "apigateway:POST",
-        "apigateway:PUT",
-        "apigateway:DELETE",
-        "apigateway:UpdateRestApiPolicy"
-      ],
-      "Resource": [
-        "arn:aws:apigateway:*::/restapis",
-        "arn:aws:apigateway:*::/restapis/*"
-      ]
     },
     {
       "Sid": "ResourceDiscovery",
@@ -380,7 +375,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
           <Container>
             <SpaceBetween size="m">
               <Box variant="h3">Customer Information</Box>
-              <FormField label="Customer Name" description="Enter the display name (will be converted to snake_case)">
+              <FormField label="Customer Name" description="Enter the exact display name you want to show in the SaaS platform and reports.">
                 <Input
                   value={customerNameInput}
                   onChange={({ detail }) => setCustomerNameInput(detail.value)}
@@ -389,7 +384,9 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
               </FormField>
               {customerNameInput && (
                 <Alert type="info">
-                  Will be saved as: <strong>{customerNameInput.toLowerCase().trim().replace(/[\s\-]+/g, '_').replace(/[^a-z0-9_]/g, '')}</strong>
+                  Display name: <strong>{customerNameInput.trim()}</strong>
+                  <br />
+                  Internal key for IAM and secrets: <strong>{customerNameInput.toLowerCase().trim().replace(/[\s\-]+/g, '_').replace(/[^a-z0-9_]/g, '')}</strong>
                 </Alert>
               )}
               <SpaceBetween direction="horizontal" size="xs">
@@ -411,7 +408,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
         {step === 2 && (
           <Container>
             <SpaceBetween size="m">
-              <Box variant="h3">Setup Instructions for {customerName}</Box>
+              <Box variant="h3">Setup Instructions for {customerNameInput.trim()}</Box>
               
               <Alert type="info">
                 Share these instructions with your customer to set up cross-account access.
@@ -420,6 +417,8 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
               <Box>
                 <Box variant="h4">Setup Details:</Box>
                 <Box margin={{ top: 's' }}>
+                  <Box>• <strong>Display Name:</strong> {customerNameInput.trim()}</Box>
+                  <Box>• <strong>Internal Key:</strong> {accountKey || customerNameInput.toLowerCase().trim().replace(/[\s\-]+/g, '_').replace(/[^a-z0-9_]/g, '')}</Box>
                   <Box>• <strong>Role Name:</strong> {roleName}</Box>
                   <Box>• <strong>External ID:</strong> {externalId}</Box>
                   <Box>• <strong>MSP Account:</strong> {mspAccountId || '(Loading...)'}</Box>
@@ -456,10 +455,33 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
                     </Box>
                   </Box>
 
-                  {/* Step 2: Attach Policy */}
+                  {/* Step 2: Attach Managed ReadOnlyAccess */}
                   <Box>
                     <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                      <Box variant="h5">Step 2: Attach the MSP permissions policy</Box>
+                      <Box variant="h5">Step 2: Attach AWS managed ReadOnlyAccess</Box>
+                      <CopyButton text={attachReadOnlyAccessCommand} label="Copy attach-role-policy command" />
+                    </SpaceBetween>
+                    <Box padding="s">
+                      <pre style={{ 
+                        fontSize: '11px', 
+                        margin: 0, 
+                        whiteSpace: 'pre-wrap', 
+                        wordBreak: 'break-all', 
+                        backgroundColor: '#f5f5f5', 
+                        padding: '12px', 
+                        borderRadius: '4px',
+                        maxHeight: '300px',
+                        overflow: 'auto'
+                      }}>
+                        {attachReadOnlyAccessCommand}
+                      </pre>
+                    </Box>
+                  </Box>
+
+                  {/* Step 3: Attach Add-On Policy */}
+                  <Box>
+                    <SpaceBetween direction="horizontal" size="xs" alignItems="center">
+                      <Box variant="h5">Step 3: Attach billing and security read-only add-ons</Box>
                       <CopyButton text={attachPolicyCommand} label="Copy put-role-policy command" />
                     </SpaceBetween>
                     <Box padding="s">
@@ -479,10 +501,10 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
                     </Box>
                   </Box>
 
-                  {/* Step 3: Verify */}
+                  {/* Step 4: Verify */}
                   <Box>
                     <SpaceBetween direction="horizontal" size="xs" alignItems="center">
-                      <Box variant="h5">Step 3: Verify role creation</Box>
+                      <Box variant="h5">Step 4: Verify role creation</Box>
                       <CopyButton text={verifyRoleCommand} label="Copy get-role command" />
                     </SpaceBetween>
                     <Box padding="s">
@@ -498,11 +520,21 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
                       </pre>
                     </Box>
                   </Box>
+                  <Box>
+                    <Box variant="h5">24/7 monitoring coverage summary</Box>
+                    <Box>• Default onboarding now uses a read-only cross-account role: AWS managed <strong>ReadOnlyAccess</strong> plus small billing and security inventory add-ons.</Box>
+                    <Box>• Baseline monitoring depends on CloudWatch, CloudTrail, EC2, RDS, ECS, ELB, Cost Explorer, Budgets, and tag discovery.</Box>
+                    <Box>• Optional advanced security monitoring depends on GuardDuty, Security Hub, and Inspector being enabled in the customer account.</Box>
+                    <Box>• If those optional security services are not enabled, the account still supports CloudWatch-first and CloudTrail-based monitoring.</Box>
+                  </Box>
                 </SpaceBetween>
               </ExpandableSection>
 
               <ExpandableSection headerText="Required Permissions by Agent">
                 <SpaceBetween size="s">
+                  <Alert type="info">
+                    The onboarding preset now uses AWS managed <strong>ReadOnlyAccess</strong> as the base role and adds only a small read-only inline policy for <strong>Cost Explorer</strong>, <strong>Budgets</strong>, <strong>Trusted Advisor</strong>, <strong>Security Hub</strong>, <strong>GuardDuty</strong>, <strong>Inspector</strong>, <strong>S3 posture</strong>, and <strong>tag discovery</strong>. No remediation or write actions are included by default.
+                  </Alert>
                   <Box>
                     <Box variant="h5">CloudWatch Agent</Box>
                     <Box>• <code>cloudwatch:Describe/Get/List*</code> — alarms, metrics, dashboards</Box>
@@ -516,7 +548,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
                     <Box>• <code>securityhub:GetFindings, ListFindings</code></Box>
                     <Box>• <code>securityhub:GetEnabledStandards, DescribeStandards</code></Box>
                     <Box>• <code>securityhub:ListSecurityControlDefinitions</code></Box>
-                    <Box>• <code>securityhub:BatchUpdateFindings</code> — for remediation</Box>
+                    <Box>• <em>Read-only preset excludes remediation actions</em></Box>
                   </Box>
                   <Box>
                     <Box variant="h5">Cost Explorer Agent</Box>
@@ -534,7 +566,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
                     <Box variant="h5">General (all agents)</Box>
                     <Box>• <code>sts:GetCallerIdentity</code> — credential verification</Box>
                     <Box>• <code>tag:GetResources</code> — resource discovery</Box>
-                    <Box>• <code>apigateway:*</code> — remediation actions</Box>
+                    <Box>• <code>s3:GetBucket*</code> and account/public access block reads — storage posture visibility</Box>
                   </Box>
                 </SpaceBetween>
               </ExpandableSection>
@@ -553,7 +585,7 @@ export function AddAccountModal({ visible, onDismiss, onAccountAdded }: AddAccou
         {step === 3 && (
           <Container>
             <SpaceBetween size="m">
-              <Box variant="h3">Test Connection - {customerName}</Box>
+              <Box variant="h3">Test Connection - {customerNameInput.trim()}</Box>
               {error && <Alert type="error" dismissible onDismiss={() => setError('')}>{error}</Alert>}
               <FormField 
                 label="Customer AWS Account ID"

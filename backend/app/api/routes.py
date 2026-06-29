@@ -20,14 +20,15 @@ Architecture note:
   HTTP surface only — no agent logic lives here.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Cookie, Response, Request, Query
-from fastapi.responses import StreamingResponse, JSONResponse
-from typing import Dict, Optional
+from fastapi import APIRouter, Depends, HTTPException, status, Cookie, Response, Request, Query, UploadFile, File, Form
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, validator
 from app.core.auth import get_current_user
 from app.services.account_service import get_account_service
 from app.core.secrets_credential_manager import get_current_msp_principal_arn, get_current_msp_account_id
 from app.services.health_service import get_health_service
+from app.services.security_inventory_service import get_security_inventory_service
 from app.services.workflow_service import get_workflow_service
 from app.core.direct_router import get_direct_router
 from app.core.config import settings
@@ -52,14 +53,77 @@ def _safe_error_message(exc: Exception) -> str:
         return f"AWS service error ({exc.response['Error']['Code']}). Check server logs for details."
     return "An unexpected error occurred. Please try again."
 
+
+def _raise_cost_api_error(action: str, exc: Exception) -> None:
+    logger.error("Failed to %s: %s", action, exc, exc_info=True)
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"{action.capitalize()} is temporarily unavailable. Please try again shortly.",
+    )
+
+
+def _raise_billing_api_error(action: str, exc: Exception) -> None:
+    logger.error("Failed to %s: %s", action, exc, exc_info=True)
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"{action.capitalize()} is temporarily unavailable. Please try again shortly.",
+    )
+
+
+async def _await_service_with_timeout(action: str, coro, timeout_seconds: int = 20):
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout_seconds)
+    except asyncio.TimeoutError as exc:
+        logger.error("%s timed out after %ss", action, timeout_seconds, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"{action.capitalize()} is temporarily unavailable because the request timed out. Please try again shortly.",
+        ) from exc
+
+
+def _apply_cost_request_account_context(account_name: Optional[str], payer_scope_only: bool = False) -> None:
+    """Scope cost queries to the selected sidebar account for this request.
+
+    Cost Explorer billing APIs are queried from the MSP/payer side and then
+    narrowed with LINKED_ACCOUNT. For selected customer accounts we still load
+    the account reference/session metadata so the cost service can resolve the
+    exact configured AWS account ID for that LINKED_ACCOUNT filter.
+    """
+    from app.core.workspace_context import get_workspace_context
+
+    if account_name is None:
+        return
+    normalized_account_name = _sanitize_account_name((account_name or "default").strip()) or "default"
+    workspace = get_workspace_context()
+    if normalized_account_name == "default":
+        workspace.set_account_reference(None)
+        return
+    if payer_scope_only:
+        workspace.set_account_reference(normalized_account_name)
+        return
+    if not workspace.set_current_account(normalized_account_name):
+        workspace.set_account_reference(normalized_account_name)
+
+
+def _clear_billing_request_account_context() -> None:
+    """Force billing automation APIs to use the MSP consolidated payer scope."""
+    from app.core.workspace_context import get_workspace_context
+
+    get_workspace_context().clear_context()
+
 # AgentCore Memory client — shared across requests, lazy-initialized
 _memory_client = None
 _memory_client_lock = threading.Lock()
 
-def _user_session_id(user_id: str) -> str:
-    """Daily-rotating AgentCore Memory session ID — STM resets each day, LTM provides cross-day recall."""
+def _user_session_id(user_id: str, account_name: str = "default") -> str:
+    """Daily-rotating AgentCore Memory session ID scoped to the selected account."""
     from datetime import date
-    return f"msp-{user_id}-{date.today().isoformat()}"
+    safe_account = _sanitize_account_name(account_name or "default") or "default"
+    return f"msp-{user_id}-{safe_account}-{date.today().isoformat()}"
 
 
 def _get_memory_client():
@@ -181,6 +245,10 @@ class AccountCreateRequest(BaseModel):
     description: Optional[str] = None
 
 
+class AccountRenameRequest(BaseModel):
+    display_name: str
+
+
 class AccountResponse(BaseModel):
     id: str
     name: str
@@ -190,6 +258,126 @@ class AccountResponse(BaseModel):
     external_id: str
     created_at: Optional[str]
     needs_refresh: bool
+
+
+class CostReportRequest(BaseModel):
+    report_name: str
+    report_type: str
+    output_format: str
+    filters: Dict[str, Any] = {}
+    schedule: Dict[str, Any] = {}
+    delivery: Dict[str, Any] = {}
+
+
+class BillingReportRequest(BaseModel):
+    report_name: str
+    output_format: str = "xlsx"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    accounts: List[str] = []
+    services: List[str] = []
+    schedule: Dict[str, Any] = {}
+    delivery: Dict[str, Any] = {}
+
+
+class BillingScheduleUpdateRequest(BaseModel):
+    daily_sync_cron: Optional[str] = None
+    midmonth_consolidation_cron: Optional[str] = None
+    month_end_consolidation_cron: Optional[str] = None
+    report_generation_cron: Optional[str] = None
+
+
+class AdminUserCreateRequest(BaseModel):
+    name: str
+    email: str
+    role: str
+
+
+class AdminUserUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    email: Optional[str] = None
+    role: Optional[str] = None
+    status: Optional[str] = None
+
+
+class AdminWebhookConfigRequest(BaseModel):
+    teams: Optional[Dict[str, Any]] = None
+    slack: Optional[Dict[str, Any]] = None
+    custom: Optional[List[Dict[str, Any]]] = None
+
+
+class AdminSettingsUpdateRequest(BaseModel):
+    alert_email: Optional[str] = None
+    report_frequency: Optional[str] = None
+    enable_24_7_monitoring: Optional[bool] = None
+    send_cost_anomaly_notifications: Optional[bool] = None
+    auto_remediation_idle_resources: Optional[bool] = None
+    dark_mode: Optional[str] = None
+    timezone: Optional[str] = None
+    currency: Optional[str] = None
+
+
+class InfracostEstimateRequest(BaseModel):
+    iac_content: str
+    provider: str = "terraform"
+
+
+class InfracostCompareRequest(BaseModel):
+    current_iac: str
+    proposed_iac: str
+    provider: str = "terraform"
+
+
+class InfracostSimulationRequest(BaseModel):
+    service: Optional[str] = None
+    scale_multiplier: float = 1.0
+    rds_multi_az: bool = False
+    traffic_growth_multiplier: float = 1.0
+
+
+class InfracostUploadSessionRequest(BaseModel):
+    filename: str
+    template_filename: Optional[str] = None
+    assumptions: Dict[str, Any] = {}
+    project_content_type: Optional[str] = None
+    template_content_type: Optional[str] = None
+
+
+class InfracostS3AnalysisRequest(BaseModel):
+    s3_url: str
+    assumptions: Dict[str, Any] = {}
+    template_s3_url: Optional[str] = None
+
+
+class AlertRuleRequest(BaseModel):
+    name: str
+    type: str
+    threshold: Optional[float] = None
+    severity: Optional[str] = "medium"
+    channels: List[str] = []
+    enabled: bool = True
+
+
+class NotificationTestRequest(BaseModel):
+    channel: str
+    title: Optional[str] = None
+    message: Optional[str] = None
+    webhook_url: Optional[str] = None
+    channel_name: Optional[str] = None
+    email: Optional[str] = None
+
+
+class MonitoringConfigRequest(BaseModel):
+    enabled: Optional[bool] = None
+    selected_accounts: Optional[List[str]] = None
+    suppression_minutes: Optional[int] = None
+    auto_resolve_after_minutes: Optional[int] = None
+    teams: Optional[Dict[str, Any]] = None
+    categories: Optional[Dict[str, Any]] = None
+
+
+class MonitoringRunRequest(BaseModel):
+    accounts: Optional[List[str]] = None
 
 
 # Helper Functions
@@ -385,7 +573,7 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
     from app.core.workspace_context import get_workspace_context
     from app.services.chat_state import (
         update_progress, complete_request, fail_request,
-        append_streaming_event, set_streaming_content
+        append_streaming_event, append_streaming_events, set_streaming_content
     )
 
     agent_hint = _detect_agent_stage(request.message)
@@ -419,7 +607,12 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
         # turns are grouped.  LTM always persists via actor_id regardless.
         if not request.conversation_id:
             logger.warning(f"No conversation_id in chat request from user {user_id} — falling back to daily session")
-        session_id = f"msp-{user_id}-{request.conversation_id}" if request.conversation_id else _user_session_id(user_id)
+        session_account = request.account_name or "default"
+        session_id = (
+            f"msp-{user_id}-{session_account}-{request.conversation_id}"
+            if request.conversation_id
+            else _user_session_id(user_id, session_account)
+        )
 
         workspace = get_workspace_context()
         if request.account_name and request.account_name != "default":
@@ -451,25 +644,27 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
         async def _emit_routing():
             await asyncio.sleep(1)
             update_progress(request_id, "routing", "Routing to specialist agent")
-            append_streaming_event(request_id, {
-                "event": "agent_switch",
-                "data": {
-                    "from_agent": "supervisor",
-                    "to_agent": agent_hint,
-                    "message": f"Routing to {agent_hint} specialist",
-                    "routing_reason": routing_reason,
-                    "agent_index": 1,
-                    "agent_count": len(expected_agents) if len(expected_agents) > 1 else 1,
-                }
-            })
-            append_streaming_event(request_id, {
-                "event": "tool_call",
-                "data": {
-                    "tool_name": specialist_tool,
-                    "agent": agent_hint,
-                    "routing_reason": query_snippet,
-                }
-            })
+            append_streaming_events(request_id, [
+                {
+                    "event": "agent_switch",
+                    "data": {
+                        "from_agent": "supervisor",
+                        "to_agent": agent_hint,
+                        "message": f"Routing to {agent_hint} specialist",
+                        "routing_reason": routing_reason,
+                        "agent_index": 1,
+                        "agent_count": len(expected_agents) if len(expected_agents) > 1 else 1,
+                    }
+                },
+                {
+                    "event": "tool_call",
+                    "data": {
+                        "tool_name": specialist_tool,
+                        "agent": agent_hint,
+                        "routing_reason": query_snippet,
+                    }
+                },
+            ])
 
         # Emit step 3: Execution progress (after 3s)
         async def _emit_delegating():
@@ -564,56 +759,71 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
                 "workflow_id": wf_id,
             })
 
-        # --- Load conversation history from AgentCore Memory (direct routing path) ---
-        # The Supervisor Runtime loads memory internally (supervisor_runtime.py).
-        # For the direct-routing path we load it here and prepend it to the prompt so
-        # specialists receive the same recent-turns context they would get via Supervisor.
+        # Load STM and LTM concurrently so memory lookups do not stack linearly on every turn.
         memory_context_prefix = ""
+        ltm_context = ""
         memory_id = settings.MEMORY_ID
-        if memory_id:
+        ltm_strategy_id = _get_semantic_strategy_id()
+
+        async def _load_stm_context() -> str:
+            if not memory_id:
+                return ""
             try:
                 mem_client = _get_memory_client()
-                if mem_client:
-                    turns = mem_client.get_last_k_turns(
-                        memory_id=memory_id, actor_id=user_id, session_id=session_id, k=3
-                    )
-                    if turns:
-                        lines = []
-                        for turn in turns:
-                            for msg in turn:
-                                role = msg.get('role', '')
-                                content = msg.get('content', {}).get('text', '')
-                                content = _truncate_for_context(content, role)
-                                lines.append(f"{role}: {content}")
-                        memory_context_prefix = "Previous conversation:\n" + "\n".join(lines) + "\n\n"
+                if not mem_client:
+                    return ""
+                turns = await asyncio.to_thread(
+                    mem_client.get_last_k_turns,
+                    memory_id=memory_id,
+                    actor_id=user_id,
+                    session_id=session_id,
+                    k=3,
+                )
+                if not turns:
+                    return ""
+                lines = []
+                for turn in turns:
+                    for msg in turn:
+                        role = msg.get('role', '')
+                        content = msg.get('content', {}).get('text', '')
+                        content = _truncate_for_context(content, role)
+                        lines.append(f"{role}: {content}")
+                return "Previous conversation:\n" + "\n".join(lines) + "\n\n"
             except Exception as mem_err:
                 logger.warning(f"Failed to load memory context: {mem_err}")
+                return ""
 
-        # --- LTM (Long-Term Memory) semantic retrieval ---
-        # SemanticFacts records are keyed by namespace = /strategy/{id}/actor/{user}/account/{acct}/
-        # so facts are automatically scoped: different users or accounts never bleed into
-        # each other's context even though they share the same memory resource.
-        ltm_context = ""
-        ltm_strategy_id = _get_semantic_strategy_id()
-        if ltm_strategy_id and settings.MEMORY_ID:
+        async def _load_ltm_context() -> str:
+            if not (memory_id and ltm_strategy_id):
+                return ""
             try:
                 mem_client = _get_memory_client()
-                if mem_client:
-                    namespace = f"/strategy/{ltm_strategy_id}/actor/{user_id}/account/{account_name}/"
-                    records = mem_client.retrieve_memories(
-                        memory_id=settings.MEMORY_ID,
-                        namespace=namespace,
-                        query=request.message,
-                        top_k=5,
-                    )
-                    if records:
-                        facts = [r.get("content", {}).get("text", "") for r in records]
-                        facts = [f for f in facts if f]
-                        if facts:
-                            ltm_context = "Relevant context from previous conversations:\n" + "\n".join(f"- {f}" for f in facts[:5]) + "\n\n"
-                            logger.info(f"LTM retrieval: {len(facts)} facts for {request_id}")
+                if not mem_client:
+                    return ""
+                namespace = f"/strategy/{ltm_strategy_id}/actor/{user_id}/account/{account_name}/"
+                records = await asyncio.to_thread(
+                    mem_client.retrieve_memories,
+                    memory_id=memory_id,
+                    namespace=namespace,
+                    query=request.message,
+                    top_k=5,
+                )
+                if not records:
+                    return ""
+                facts = [r.get("content", {}).get("text", "") for r in records]
+                facts = [f for f in facts if f]
+                if not facts:
+                    return ""
+                logger.info(f"LTM retrieval: {len(facts)} facts for {request_id}")
+                return "Relevant context from previous conversations:\n" + "\n".join(f"- {f}" for f in facts[:5]) + "\n\n"
             except Exception as ltm_err:
                 logger.warning(f"LTM retrieval failed (non-fatal): {ltm_err}")
+                return ""
+
+        memory_context_prefix, ltm_context = await asyncio.gather(
+            _load_stm_context(),
+            _load_ltm_context(),
+        )
 
         # --- Direct routing: bypass Supervisor for unambiguous single-domain queries ---
         # Saves 45-90 s by calling the specialist A2A Runtime ARN directly, skipping
@@ -701,6 +911,25 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
         agent_type = "supervisor"
         streaming_succeeded = False
         content_chunk_count = 0
+        last_stream_flush_at = asyncio.get_running_loop().time()
+        last_reasoning_flag = False
+
+        def _should_flush_stream_buffer(chunk: str) -> bool:
+            nonlocal last_stream_flush_at, content_chunk_count
+            now = asyncio.get_running_loop().time()
+            if len(chunk) >= 160:
+                return True
+            if content_chunk_count % 8 == 0:
+                return True
+            if now - last_stream_flush_at >= 0.35:
+                return True
+            return False
+
+        def _flush_stream_buffer(force: bool = False) -> None:
+            nonlocal last_stream_flush_at
+            if response and force:
+                set_streaming_content(request_id, response)
+                last_stream_flush_at = asyncio.get_running_loop().time()
 
         try:
             # Stream SSE events from the Supervisor Runtime and forward each one to
@@ -731,15 +960,19 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
                     if chunk:
                         response += chunk
                         content_chunk_count += 1
-                        set_streaming_content(request_id, response)
+                        if _should_flush_stream_buffer(chunk):
+                            set_streaming_content(request_id, response)
+                            last_stream_flush_at = asyncio.get_running_loop().time()
                         if event_data.get("agent_type"):
                             agent_type = event_data["agent_type"]
                         # Persist reasoning flag so SSE poller can forward it
-                        if event_data.get("is_reasoning"):
+                        current_reasoning_flag = bool(event_data.get("is_reasoning"))
+                        if current_reasoning_flag != last_reasoning_flag:
                             append_streaming_event(request_id, {
                                 "event": "content_meta",
-                                "data": {"is_reasoning": True, "agent_type": event_data.get("agent_type", "")}
+                                "data": {"is_reasoning": current_reasoning_flag, "agent_type": event_data.get("agent_type", "")}
                             })
+                            last_reasoning_flag = current_reasoning_flag
                 elif event_name == "complete":
                     complete_response = event_data.get("response", response)
                     complete_agent = event_data.get("agent_type", agent_type)
@@ -751,7 +984,7 @@ async def _process_chat_async(request_id: str, request: ChatRequest, current_use
                     break
 
             if response:
-                set_streaming_content(request_id, response)
+                _flush_stream_buffer(force=True)
 
         except Exception as stream_err:
             logger.warning(f"Streaming invoke failed for {request_id}: {stream_err}")
@@ -949,6 +1182,7 @@ async def auth_logout(response: Response):
 async def get_chat_history(
     k: int = 10,
     conversation_id: Optional[str] = None,
+    account_name: Optional[str] = Query(default="default"),
     current_user: Dict = Depends(get_current_user),
 ):
     """Return the last k conversation turns from AgentCore Memory for the current user."""
@@ -960,12 +1194,18 @@ async def get_chat_history(
         if not _CONVERSATION_ID_PATTERN.match(conversation_id):
             raise HTTPException(status_code=400, detail="conversation_id must be a valid UUID")
 
+    normalized_account_name = _sanitize_account_name((account_name or "default").strip()) or "default"
+
     memory_id = settings.MEMORY_ID
     if not memory_id:
         return {"success": True, "messages": []}
 
     user_id = current_user.get("user_id", current_user.get("sub"))
-    session_id = f"msp-{user_id}-{conversation_id}" if conversation_id else _user_session_id(user_id)
+    session_id = (
+        f"msp-{user_id}-{normalized_account_name}-{conversation_id}"
+        if conversation_id
+        else _user_session_id(user_id, normalized_account_name)
+    )
 
     try:
         mem_client = _get_memory_client()
@@ -1053,27 +1293,33 @@ async def send_chat_message(request: ChatRequest, current_user: Dict = Depends(g
 
 
 @router.get("/chat/{request_id}")
-async def get_chat_result(request_id: str, current_user: Dict = Depends(get_current_user)):
+async def get_chat_result(
+    request_id: str,
+    include_streaming_events: bool = Query(default=False),
+    current_user: Dict = Depends(get_current_user),
+):
     """
     GET /chat/{request_id} — poll once for a chat request's current state.
 
     Auth: Bearer JWT (Cognito).
-    Response: {request_id, status, progress, result, streaming_events}
+    Response: {request_id, status, progress, result, streaming_events?}
     Status values: "processing" | "complete" | "error"
     Returns 404 if the request_id is not found or belongs to a different user.
     """
     from app.services.chat_state import get_request
     user_id = current_user.get("user_id", current_user.get("sub"))
-    entry = get_request(request_id, user_id)
+    entry = get_request(request_id, user_id, include_streaming_events=include_streaming_events)
     if not entry:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found or access denied")
-    return {
+    payload = {
         "request_id": request_id,
         "status": entry["status"],
         "progress": entry["progress"],
         "result": entry.get("result"),
-        "streaming_events": entry.get("streaming_events", []),
     }
+    if include_streaming_events:
+        payload["streaming_events"] = entry.get("streaming_events", [])
+    return payload
 
 
 @router.get("/chat/{request_id}/stream")
@@ -1119,28 +1365,31 @@ async def list_accounts(
     Query params: page (default 1), page_size (1-100, default 50)
     Response: {success, accounts: [...], total, page, page_size}
 
-    A synthetic "Default (Current MSP)" entry is always prepended so the frontend
+    A synthetic "Customer-POC" entry is always prepended so the frontend
     can select the MSP's own account without special-casing.
     """
     try:
         account_service = get_account_service()
         result = await account_service.list_accounts()
         if result["success"]:
-            accounts = [{"id": "default", "name": "Default (Current MSP)", "type": "msp", "status": "active"}]
+            accounts = [{"id": "default", "name": "Customer-POC", "type": "msp", "status": "active"}]
             for account in result["accounts"]:
                 accounts.append({
                     "id": account["id"], "name": account["name"],
                     "account_id": account["account_id"], "type": "customer",
                     "status": account["status"], "role_name": account["role_name"],
                     "external_id": account["external_id"],
-                    "created_at": account.get("created_at"), "needs_refresh": account["needs_refresh"]
+                    "created_at": account.get("created_at"),
+                    "needs_refresh": account["needs_refresh"],
+                    "last_validated_at": account.get("last_validated_at"),
+                    "health_source": account.get("health_source"),
                 })
             total = len(accounts)
             start = (page - 1) * page_size
             page_accounts = accounts[start: start + page_size]
             return {"success": True, "accounts": page_accounts, "total": total, "page": page, "page_size": page_size}
         else:
-            return {"success": True, "accounts": [{"id": "default", "name": "Default (Current MSP)", "type": "msp", "status": "active"}], "total": 1, "page": 1, "page_size": page_size, "warning": result.get("message")}
+            return {"success": True, "accounts": [{"id": "default", "name": "Customer-POC", "type": "msp", "status": "active"}], "total": 1, "page": 1, "page_size": page_size, "warning": result.get("message")}
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to list accounts")
 
@@ -1195,6 +1444,28 @@ async def create_account(request: AccountCreateRequest, current_user: Dict = Dep
     except Exception as e:
         logger.error(f"Account creation failed: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Account creation failed")
+
+
+@router.put("/accounts/{account_name}")
+async def rename_account(account_name: str, request: AccountRenameRequest, current_user: Dict = Depends(get_current_user)):
+    """
+    PUT /accounts/{account_name} - update the customer-facing display name only.
+
+    Auth: Bearer JWT (Cognito).
+    Path param remains the stable internal account key used for secrets and IAM.
+    """
+    account_name = _sanitize_account_name(account_name)
+    try:
+        account_service = get_account_service()
+        result = await account_service.update_account_display_name(account_name, request.display_name)
+        if result.get("success"):
+            return result
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result.get("message", "Account rename failed"))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Account rename failed: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Account rename failed")
 
 
 @router.delete("/accounts/{account_name}")
@@ -1339,6 +1610,43 @@ async def get_health_notifications(current_user: Dict = Depends(get_current_user
         return await health_service.get_notifications()
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to fetch notifications")
+
+
+@router.get("/security/inventory")
+async def get_security_inventory(
+    account_name: Optional[str] = Query(default="default"),
+    force_refresh: bool = Query(default=False),
+    current_user: Dict = Depends(get_current_user),
+):
+    """
+    GET /security/inventory - resource inventory and security posture for the selected account.
+
+    Auth: Bearer JWT (Cognito).
+    Query params:
+      account_name - selected sidebar account key
+      force_refresh - bypass short cache and fetch live inventory
+    """
+    try:
+        if account_name and account_name != "default":
+            workspace = get_workspace_context()
+            normalized_account_name = _sanitize_account_name(account_name.strip()) or "default"
+            if not workspace.set_current_account(normalized_account_name):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Selected account '{normalized_account_name}' does not have active credentials. Refresh the account and try again.",
+                )
+        else:
+            get_workspace_context().clear_context()
+
+        service = get_security_inventory_service()
+        return {"success": True, "data": await service.get_inventory(force_refresh=force_refresh)}
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception as exc:
+        logger.error("Failed to load security inventory: %s", exc, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Security inventory is temporarily unavailable.")
 
 
 @router.get("/workflows/pending")
@@ -1547,6 +1855,7 @@ async def get_costs_by_service(
 async def get_costs_by_account(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(default="default"),
     current_user: Dict = Depends(get_current_user),
 ):
     """
@@ -1556,6 +1865,7 @@ async def get_costs_by_account(
     Response: {accounts, total}
     """
     try:
+        _apply_cost_request_account_context(account_name)
         from app.services.cost_explorer_service import get_cost_explorer_service
         cost_service = get_cost_explorer_service(region=settings.AWS_REGION)
         result = await cost_service.get_costs_by_account(start_date, end_date)
@@ -1563,3 +1873,1000 @@ async def get_costs_by_account(
     except Exception as e:
         logger.error(f"Failed to get costs by account: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Costs by account failed")
+
+
+@router.get("/costs/analytics")
+async def get_cost_analytics(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(default="default"),
+    accounts: Optional[str] = Query(None),
+    regions: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    usage_types: Optional[str] = Query(None),
+    record_types: Optional[str] = Query(None),
+    project: Optional[str] = Query(None),
+    environment: Optional[str] = Query(None),
+    ownership: Optional[str] = Query(None),
+    type: Optional[str] = Query(None),
+    team: Optional[str] = Query(None),
+    cost_center: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        _apply_cost_request_account_context(account_name)
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        service = get_cost_explorer_service(region=settings.AWS_REGION)
+        data = await _await_service_with_timeout("cost analytics", service.get_dashboard_data(
+            start_date=start_date,
+            end_date=end_date,
+            accounts=accounts,
+            regions=regions,
+              services=services,
+              usage_types=usage_types,
+              record_types=record_types,
+              project=project,
+              environment=environment,
+              ownership=ownership,
+              type=type,
+              team=team,
+              cost_center=cost_center,
+          ))
+        asyncio.create_task(
+            service.prewarm_default_views(
+                start_date=start_date,
+                end_date=end_date,
+                accounts=accounts,
+                regions=regions,
+                services=services,
+                usage_types=usage_types,
+                record_types=record_types,
+                project=project,
+                environment=environment,
+                ownership=ownership,
+                type=type,
+                team=team,
+                cost_center=cost_center,
+            )
+        )
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_cost_api_error("get cost analytics", e)
+
+
+@router.get("/costs/filters")
+async def get_cost_filter_options(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(default="default"),
+    accounts: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        _apply_cost_request_account_context(account_name)
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        service = get_cost_explorer_service(region=settings.AWS_REGION)
+        data = await _await_service_with_timeout(
+            "cost filters",
+            service.get_filter_options(start_date, end_date, accounts=accounts),
+            timeout_seconds=15,
+        )
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_cost_api_error("get cost filters", e)
+
+
+@router.get("/costs/forecast")
+async def get_cost_forecast(
+    horizon_days: int = Query(30, ge=7, le=365),
+    group_by: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(default="default"),
+    accounts: Optional[str] = Query(None),
+    regions: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    usage_types: Optional[str] = Query(None),
+    record_types: Optional[str] = Query(None),
+    project: Optional[str] = Query(None),
+    environment: Optional[str] = Query(None),
+    ownership: Optional[str] = Query(None),
+    type: Optional[str] = Query(None),
+    team: Optional[str] = Query(None),
+    cost_center: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        _apply_cost_request_account_context(account_name)
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        service = get_cost_explorer_service(region=settings.AWS_REGION)
+        data = await _await_service_with_timeout("cost forecast", service.get_forecast(
+            horizon_days=horizon_days,
+            group_by=group_by,
+            start_date=start_date,
+            end_date=end_date,
+            accounts=accounts,
+            regions=regions,
+              services=services,
+              usage_types=usage_types,
+              record_types=record_types,
+              project=project,
+              environment=environment,
+              ownership=ownership,
+              type=type,
+              team=team,
+              cost_center=cost_center,
+          ))
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_cost_api_error("get cost forecast", e)
+
+
+@router.get("/costs/anomalies")
+async def get_cost_anomalies(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(default="default"),
+    accounts: Optional[str] = Query(None),
+    regions: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    usage_types: Optional[str] = Query(None),
+    record_types: Optional[str] = Query(None),
+    project: Optional[str] = Query(None),
+    environment: Optional[str] = Query(None),
+    ownership: Optional[str] = Query(None),
+    type: Optional[str] = Query(None),
+    team: Optional[str] = Query(None),
+    cost_center: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        _apply_cost_request_account_context(account_name)
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        service = get_cost_explorer_service(region=settings.AWS_REGION)
+        data = await _await_service_with_timeout("cost anomalies", service.get_anomalies(
+            start_date=start_date,
+            end_date=end_date,
+            severity=severity,
+            accounts=accounts,
+            regions=regions,
+              services=services,
+              usage_types=usage_types,
+              record_types=record_types,
+              project=project,
+              environment=environment,
+              ownership=ownership,
+              type=type,
+              team=team,
+              cost_center=cost_center,
+          ))
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_cost_api_error("get cost anomalies", e)
+
+
+@router.get("/costs/drilldown")
+async def get_cost_drilldown(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    path: Optional[str] = Query("service,account"),
+    account_name: Optional[str] = Query(default="default"),
+    accounts: Optional[str] = Query(None),
+    regions: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    usage_types: Optional[str] = Query(None),
+    record_types: Optional[str] = Query(None),
+    project: Optional[str] = Query(None),
+    environment: Optional[str] = Query(None),
+    ownership: Optional[str] = Query(None),
+    type: Optional[str] = Query(None),
+    team: Optional[str] = Query(None),
+    cost_center: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        _apply_cost_request_account_context(account_name)
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        service = get_cost_explorer_service(region=settings.AWS_REGION)
+        data = await _await_service_with_timeout("cost drilldown", service.get_drilldown(
+            start_date=start_date,
+            end_date=end_date,
+            path=path,
+            accounts=accounts,
+            regions=regions,
+              services=services,
+              usage_types=usage_types,
+              record_types=record_types,
+              project=project,
+              environment=environment,
+              ownership=ownership,
+              type=type,
+              team=team,
+              cost_center=cost_center,
+          ))
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_cost_api_error("get cost drilldown", e)
+
+
+@router.get("/costs/comparison")
+async def get_cost_comparison(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    compare_by: str = Query("service"),
+    account_name: Optional[str] = Query(default="default"),
+    accounts: Optional[str] = Query(None),
+    regions: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    usage_types: Optional[str] = Query(None),
+    record_types: Optional[str] = Query(None),
+    project: Optional[str] = Query(None),
+    environment: Optional[str] = Query(None),
+    ownership: Optional[str] = Query(None),
+    type: Optional[str] = Query(None),
+    team: Optional[str] = Query(None),
+    cost_center: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        _apply_cost_request_account_context(account_name)
+        from app.services.cost_explorer_service import get_cost_explorer_service
+        service = get_cost_explorer_service(region=settings.AWS_REGION)
+        data = await _await_service_with_timeout("cost comparison", service.get_comparison(
+            start_date=start_date,
+            end_date=end_date,
+            compare_by=compare_by,
+            accounts=accounts,
+            regions=regions,
+              services=services,
+              usage_types=usage_types,
+              record_types=record_types,
+              project=project,
+              environment=environment,
+              ownership=ownership,
+              type=type,
+              team=team,
+              cost_center=cost_center,
+          ))
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_cost_api_error("get cost comparison", e)
+
+
+@router.post("/reports/generate")
+async def generate_cost_report(
+    request: CostReportRequest,
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        from app.services.cost_report_service import get_cost_report_service
+        service = get_cost_report_service()
+        job = await service.create_report(
+            report_name=request.report_name,
+            report_type=request.report_type,
+            output_format=request.output_format,
+            filters=request.filters,
+            schedule=request.schedule,
+            delivery=request.delivery,
+        )
+        return {"success": True, "data": job}
+    except Exception as e:
+        logger.error(f"Failed to generate report: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/reports/history")
+async def get_report_history(current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.cost_report_service import get_cost_report_service
+        service = get_cost_report_service()
+        return {"success": True, "data": await _await_service_with_timeout("report history", service.list_reports(), timeout_seconds=10)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to get report history: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/reports/{report_id}")
+async def get_report_status(report_id: str, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.cost_report_service import get_cost_report_service
+        service = get_cost_report_service()
+        return {"success": True, "data": await service.get_report(report_id)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
+    except Exception as e:
+        logger.error(f"Failed to get report status: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/reports/{report_id}/download")
+async def download_report(report_id: str, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.cost_report_service import get_cost_report_service
+        service = get_cost_report_service()
+        report = await service.get_report(report_id)
+        file_path = report.get("file_path")
+        if report.get("status") != "completed" or not file_path:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Report is not ready for download")
+        return FileResponse(path=file_path, filename=f"{report['name']}.{report['format']}")
+    except HTTPException:
+        raise
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
+    except Exception as e:
+        logger.error(f"Failed to download report: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/reports/list")
+async def get_report_list_alias(current_user: Dict = Depends(get_current_user)):
+    return await get_report_history(current_user)
+
+
+@router.get("/billing/preview")
+async def get_billing_preview(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    accounts: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    sync_missing: bool = Query(True),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        from app.services.billing_automation_service import get_billing_automation_service
+
+        _clear_billing_request_account_context()
+        service = get_billing_automation_service()
+        data = await _await_service_with_timeout(
+            "billing preview",
+            service.get_preview(
+                start_date=start_date,
+                end_date=end_date,
+                accounts=[item.strip() for item in accounts.split(",") if item.strip()] if accounts else None,
+                services=[item.strip() for item in services.split(",") if item.strip()] if services else None,
+                sync_missing=sync_missing,
+            ),
+            timeout_seconds=12,
+        )
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_billing_api_error("billing preview", e)
+
+
+@router.post("/billing/sync/daily")
+async def run_daily_billing_sync(
+    run_date: Optional[str] = Query(None),
+    force: bool = Query(False),
+    accounts: Optional[str] = Query(None),
+    services: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        from app.services.billing_automation_service import get_billing_automation_service
+
+        _clear_billing_request_account_context()
+        service = get_billing_automation_service()
+        data = await service.sync_daily(
+            run_date=run_date,
+            force=force,
+            account_ids=[item.strip() for item in accounts.split(",") if item.strip()] if accounts else None,
+            services=[item.strip() for item in services.split(",") if item.strip()] if services else None,
+        )
+        return {"success": True, "data": data}
+    except Exception as e:
+        logger.error(f"Failed to run daily billing sync: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.post("/billing/reports/generate")
+async def generate_billing_report(
+    request: BillingReportRequest,
+    current_user: Dict = Depends(get_current_user),
+):
+    try:
+        from app.services.billing_automation_service import get_billing_automation_service
+
+        _clear_billing_request_account_context()
+        service = get_billing_automation_service()
+        job = await _await_service_with_timeout(
+            "billing report queue",
+            service.create_report(
+                report_name=request.report_name,
+                output_format=request.output_format,
+                start_date=request.start_date,
+                end_date=request.end_date,
+                accounts=None,
+                services=request.services,
+                schedule=request.schedule,
+                delivery=request.delivery,
+            ),
+            timeout_seconds=8,
+        )
+        return {"success": True, "data": job}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_billing_api_error("billing report queue", e)
+
+
+@router.get("/billing/reports/history")
+async def get_billing_report_history(current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.billing_automation_service import get_billing_automation_service
+
+        _clear_billing_request_account_context()
+        service = get_billing_automation_service()
+        return {"success": True, "data": await _await_service_with_timeout("billing report history", service.list_reports(), timeout_seconds=10)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_billing_api_error("billing report history", e)
+
+
+@router.get("/billing/reports/{report_id}")
+async def get_billing_report_status(report_id: str, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.billing_automation_service import get_billing_automation_service
+
+        _clear_billing_request_account_context()
+        service = get_billing_automation_service()
+        return {"success": True, "data": await service.get_report(report_id)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Billing report not found")
+    except Exception as e:
+        logger.error(f"Failed to get billing report: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/billing/reports/{report_id}/download")
+async def download_billing_report(report_id: str, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.billing_automation_service import get_billing_automation_service
+
+        _clear_billing_request_account_context()
+        service = get_billing_automation_service()
+        report = await service.get_report(report_id)
+        file_path = report.get("file_path")
+        if report.get("status") != "completed" or not file_path:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Billing report is not ready for download")
+        return FileResponse(path=file_path, filename=f"{report['name']}.{report['format']}")
+    except HTTPException:
+        raise
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Billing report not found")
+    except Exception as e:
+        logger.error(f"Failed to download billing report: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get("/billing/schedules")
+async def get_billing_schedules(current_user: Dict = Depends(get_current_user)):
+    from app.services.billing_automation_service import get_billing_automation_service
+
+    _clear_billing_request_account_context()
+    service = get_billing_automation_service()
+    return {"success": True, "data": await service.get_schedule_config()}
+
+
+@router.put("/billing/schedules")
+async def update_billing_schedules(request: BillingScheduleUpdateRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.billing_automation_service import get_billing_automation_service
+
+    _clear_billing_request_account_context()
+    service = get_billing_automation_service()
+    return {"success": True, "data": await service.update_schedule_config(request.model_dump(exclude_none=True))}
+
+
+@router.get("/admin/users")
+async def list_admin_users(current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    service = get_platform_admin_service()
+    return {"success": True, "data": await service.list_users()}
+
+
+@router.post("/admin/users")
+async def create_admin_user(request: AdminUserCreateRequest, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.platform_admin_service import get_platform_admin_service
+        service = get_platform_admin_service()
+        actor = current_user.get("email", current_user.get("username", "system"))
+        user = await service.create_user(request.name, request.email, request.role, actor)
+        return {"success": True, "data": user}
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.put("/admin/users/{user_id}")
+async def update_admin_user(user_id: str, request: AdminUserUpdateRequest, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.platform_admin_service import get_platform_admin_service
+        service = get_platform_admin_service()
+        actor = current_user.get("email", current_user.get("username", "system"))
+        user = await service.update_user(user_id, request.model_dump(), actor)
+        return {"success": True, "data": user}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+
+@router.delete("/admin/users/{user_id}")
+async def delete_admin_user(user_id: str, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.platform_admin_service import get_platform_admin_service
+        service = get_platform_admin_service()
+        actor = current_user.get("email", current_user.get("username", "system"))
+        return {"success": True, "data": await service.delete_user(user_id, actor)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+
+@router.get("/settings/webhooks")
+async def get_webhook_settings(current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    service = get_platform_admin_service()
+    return {"success": True, "data": await service.get_webhooks()}
+
+
+@router.post("/settings/webhooks/configure")
+async def configure_webhooks(request: AdminWebhookConfigRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    service = get_platform_admin_service()
+    actor = current_user.get("email", current_user.get("username", "system"))
+    data = await service.configure_webhooks(request.model_dump(exclude_none=True), actor)
+    return {"success": True, "data": data}
+
+
+@router.get("/settings")
+async def get_platform_settings(current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    service = get_platform_admin_service()
+    return {"success": True, "data": await service.get_settings()}
+
+
+@router.get("/admin/bootstrap")
+async def get_admin_bootstrap(current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    account_service = get_account_service()
+    admin_service = get_platform_admin_service()
+    accounts_result = await account_service.list_accounts()
+    accounts = [{"id": "default", "name": "Customer-POC", "type": "msp", "status": "active"}]
+    if accounts_result.get("success"):
+        for account in accounts_result.get("accounts", []):
+            accounts.append({
+                "id": account["id"],
+                "name": account["name"],
+                "account_id": account["account_id"],
+                "type": "customer",
+                "status": account["status"],
+                "role_name": account["role_name"],
+                "external_id": account["external_id"],
+                "created_at": account.get("created_at"),
+                "needs_refresh": account["needs_refresh"],
+                "last_validated_at": account.get("last_validated_at"),
+                "health_source": account.get("health_source"),
+            })
+    bootstrap = await admin_service.get_bootstrap()
+    bootstrap["accounts"] = accounts
+    return {"success": True, "data": bootstrap}
+
+
+@router.put("/settings")
+async def update_platform_settings(request: AdminSettingsUpdateRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    service = get_platform_admin_service()
+    actor = current_user.get("email", current_user.get("username", "system"))
+    data = await service.update_settings(request.model_dump(exclude_none=True), actor)
+    return {"success": True, "data": data}
+
+
+@router.get("/admin/audit-logs")
+async def get_admin_audit_logs(current_user: Dict = Depends(get_current_user)):
+    from app.services.platform_admin_service import get_platform_admin_service
+    service = get_platform_admin_service()
+    return {"success": True, "data": await service.get_audit_logs()}
+
+
+@router.get("/alerts")
+async def list_alerts(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.cost_explorer_service import get_cost_explorer_service
+    service = get_cost_explorer_service(region=settings.AWS_REGION)
+    anomalies = await service.get_anomalies(start_date=start_date, end_date=end_date, severity=severity)
+    alerts = [
+        {
+            "alert_id": f"anomaly-{index}",
+            "type": "Cost Anomaly",
+            "severity": item["severity"],
+            "timestamp": item["date"],
+            "status": "NEW",
+            "description": f"Actual {item['actual_cost']} vs expected {item['expected_cost']}",
+            "root_causes": item["root_causes"],
+        }
+        for index, item in enumerate(anomalies["anomalies"], start=1)
+    ]
+    return {"success": True, "data": alerts}
+
+
+@router.get("/monitoring/config")
+async def get_monitoring_config(current_user: Dict = Depends(get_current_user)):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    return {"success": True, "data": await service.get_config()}
+
+
+@router.put("/monitoring/config")
+async def update_monitoring_config(request: MonitoringConfigRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    return {"success": True, "data": await service.update_config(request.model_dump(exclude_none=True))}
+
+
+@router.get("/monitoring/summary")
+async def get_monitoring_summary(current_user: Dict = Depends(get_current_user)):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    return {"success": True, "data": await service.get_summary()}
+
+
+@router.get("/monitoring/incidents")
+async def get_monitoring_incidents(
+    status: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    return {"success": True, "data": await service.list_incidents(status=status, limit=limit)}
+
+
+@router.get("/monitoring/runs")
+async def get_monitoring_runs(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    return {"success": True, "data": await service.list_runs(limit=limit)}
+
+
+@router.get("/monitoring/worker-status")
+async def get_monitoring_worker_status(current_user: Dict = Depends(get_current_user)):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    return {"success": True, "data": await service.get_worker_status()}
+
+
+@router.get("/cache/status")
+async def get_cache_status(current_user: Dict = Depends(get_current_user)):
+    from app.services.cache_service import get_cache_service
+    return {"success": True, "data": get_cache_service().status()}
+
+
+@router.post("/monitoring/evaluate")
+async def run_monitoring_evaluation(request: Optional[MonitoringRunRequest] = None, current_user: Dict = Depends(get_current_user)):
+    from app.services.monitoring_service import get_monitoring_service
+    service = get_monitoring_service()
+    actor = current_user.get("email", current_user.get("username", "manual"))
+    forced_accounts = request.accounts if request else None
+    return {"success": True, "data": await service.queue_manual_evaluation(actor=actor, forced_accounts=forced_accounts)}
+
+
+@router.post("/alerts/evaluate")
+async def evaluate_alert_rules(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.cost_explorer_service import get_cost_explorer_service
+    from app.services.notification_service import get_notification_service
+
+    cost_service = get_cost_explorer_service(region=settings.AWS_REGION)
+    notification_service = get_notification_service()
+    anomalies = await cost_service.get_anomalies(start_date=start_date, end_date=end_date, severity=severity)
+    deliveries = []
+    for item in anomalies["anomalies"]:
+        deliveries.extend(
+            await notification_service.evaluate_alert(
+                alert_type="cost_anomaly",
+                severity=item["severity"],
+                metric_value=float(item["delta"]),
+                context={"message": f"Actual ${item['actual_cost']} vs expected ${item['expected_cost']} on {item['date']}"},
+            )
+        )
+    return {"success": True, "data": deliveries}
+
+
+@router.get("/alert-rules")
+async def list_alert_rules(current_user: Dict = Depends(get_current_user)):
+    from app.services.notification_service import get_notification_service
+    service = get_notification_service()
+    return {"success": True, "data": await service.list_rules()}
+
+
+@router.post("/alert-rules")
+async def create_alert_rule(request: AlertRuleRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.notification_service import get_notification_service
+    service = get_notification_service()
+    return {"success": True, "data": await service.create_rule(request.model_dump())}
+
+
+@router.put("/alert-rules/{rule_id}")
+async def update_alert_rule(rule_id: str, request: AlertRuleRequest, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.notification_service import get_notification_service
+        service = get_notification_service()
+        return {"success": True, "data": await service.update_rule(rule_id, request.model_dump())}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found")
+
+
+@router.delete("/alert-rules/{rule_id}")
+async def delete_alert_rule(rule_id: str, current_user: Dict = Depends(get_current_user)):
+    try:
+        from app.services.notification_service import get_notification_service
+        service = get_notification_service()
+        await service.delete_rule(rule_id)
+        return {"success": True}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found")
+
+
+@router.post("/notifications/test")
+async def test_notification_delivery(request: NotificationTestRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.notification_service import get_notification_service
+    service = get_notification_service()
+    payload = {
+        "webhook_url": request.webhook_url,
+        "channel": request.channel_name,
+        "to": request.email,
+        "message": request.message,
+        "title": request.title,
+    }
+    result = await service.test_channel(request.channel, payload)
+    return {"success": result["status"] == "sent", "data": result}
+
+
+@router.get("/notifications/history")
+async def get_notification_history(current_user: Dict = Depends(get_current_user)):
+    from app.services.notification_service import get_notification_service
+    service = get_notification_service()
+    return {"success": True, "data": await service.history()}
+
+
+@router.get("/dashboard/costs")
+async def dashboard_costs_alias(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    return await get_cost_analytics(start_date=start_date, end_date=end_date, account_name=account_name, current_user=current_user)
+
+
+@router.get("/dashboard/costs/anomalies")
+async def dashboard_cost_anomalies_alias(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    return await get_cost_anomalies(start_date=start_date, end_date=end_date, severity=severity, account_name=account_name, current_user=current_user)
+
+
+@router.get("/dashboard/costs/forecast")
+async def dashboard_cost_forecast_alias(
+    forecast_months: int = Query(3, ge=1, le=12),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    return await get_cost_forecast(horizon_days=forecast_months * 30, start_date=start_date, end_date=end_date, account_name=account_name, current_user=current_user)
+
+
+@router.get("/dashboard/costs/comparison")
+async def dashboard_cost_comparison_alias(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    compare_by: str = Query("service"),
+    account_name: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    return await get_cost_comparison(start_date=start_date, end_date=end_date, compare_by=compare_by, account_name=account_name, current_user=current_user)
+
+
+@router.get("/dashboard/costs/heatmap")
+async def dashboard_cost_heatmap_alias(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    account_name: Optional[str] = Query(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.cost_explorer_service import get_cost_explorer_service
+    _apply_cost_request_account_context(account_name)
+    service = get_cost_explorer_service(region=settings.AWS_REGION)
+    data = await service.get_forecast(horizon_days=30, start_date=start_date, end_date=end_date, group_by="service")
+    return {"success": True, "data": data}
+
+
+@router.post("/infracost/estimate")
+async def estimate_infrastructure_cost(request: InfracostEstimateRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+    service = get_infracost_service()
+    return {"success": True, "data": await service.estimate(request.iac_content, request.provider)}
+
+
+@router.post("/infracost/compare")
+async def compare_infrastructure_cost(request: InfracostCompareRequest, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+    service = get_infracost_service()
+    return {"success": True, "data": await service.compare(request.current_iac, request.proposed_iac, request.provider)}
+
+
+@router.get("/infracost/policies")
+async def get_infracost_policies(current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+    service = get_infracost_service()
+    return {"success": True, "data": await service.policies()}
+
+
+@router.post("/infracost/upload")
+async def upload_infrastructure_project(
+    file: UploadFile = File(...),
+    assumptions_json: Optional[str] = Form(None),
+    report_template: Optional[UploadFile] = File(None),
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.infracost_service import get_infracost_service
+
+    assumptions = json.loads(assumptions_json) if assumptions_json else {}
+    service = get_infracost_service()
+    analysis = await service.analyze_upload(
+        filename=file.filename or "upload.zip",
+        file_bytes=await file.read(),
+        assumptions=assumptions,
+        template_bytes=await report_template.read() if report_template else None,
+        template_filename=report_template.filename if report_template else None,
+    )
+    return {"success": True, "data": analysis}
+
+
+@router.post("/infracost/upload-sessions")
+async def create_infrastructure_upload_session(
+    request: InfracostUploadSessionRequest,
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        data = await service.create_upload_session(
+            filename=request.filename,
+            assumptions=request.assumptions,
+            template_filename=request.template_filename,
+            project_content_type=request.project_content_type,
+            template_content_type=request.template_content_type,
+        )
+        return {"success": True, "data": data}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+
+@router.post("/infracost/upload-sessions/{job_id}/complete")
+async def complete_infrastructure_upload_session(job_id: str, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        return {"success": True, "data": await service.start_analysis_job(job_id)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Infrastructure analysis job not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post("/infracost/analyze-s3")
+async def analyze_infrastructure_from_s3(
+    request: InfracostS3AnalysisRequest,
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        data = await service.create_analysis_job_from_s3(
+            s3_url=request.s3_url,
+            assumptions=request.assumptions,
+            template_s3_url=request.template_s3_url,
+        )
+        return {"success": True, "data": data}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get("/infracost/upload-sessions/{job_id}")
+async def get_infrastructure_upload_session(job_id: str, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        return {"success": True, "data": await service.get_analysis_job(job_id)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Infrastructure analysis job not found")
+
+
+@router.get("/infracost/analysis/{analysis_id}")
+async def get_infrastructure_analysis(analysis_id: str, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        return {"success": True, "data": await service.get_analysis(analysis_id)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis not found")
+
+
+@router.post("/infracost/analysis/{analysis_id}/simulate")
+async def simulate_infrastructure_cost(
+    analysis_id: str,
+    request: InfracostSimulationRequest,
+    current_user: Dict = Depends(get_current_user),
+):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        return {"success": True, "data": await service.simulate(analysis_id, request.model_dump())}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis not found")
+
+
+@router.post("/infracost/analysis/{analysis_id}/reports")
+async def generate_infrastructure_reports(analysis_id: str, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        return {"success": True, "data": await service.generate_report(analysis_id)}
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis not found")
+
+
+@router.get("/infracost/analysis/{analysis_id}/reports/{fmt}")
+async def download_infrastructure_report(analysis_id: str, fmt: str, current_user: Dict = Depends(get_current_user)):
+    from app.services.infracost_service import get_infracost_service
+
+    try:
+        service = get_infracost_service()
+        path = await service.get_report_path(analysis_id, fmt)
+        media_type = {
+            "csv": "text/csv",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "pdf": "application/pdf",
+            "svg": "image/svg+xml",
+        }.get(fmt.lower())
+        return FileResponse(path=str(path), filename=path.name, media_type=media_type)
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")

@@ -39,9 +39,22 @@ class Settings(BaseSettings):
     # Demo/Test Configuration
     API_ID: Optional[str] = ""
     TEST_ALARM_NAME: Optional[str] = ""
+
+    # Shared Cache / Query Serving Layer
+    REDIS_URL: Optional[str] = ""
+    REDIS_HOST: Optional[str] = ""
+    REDIS_PORT: int = 6379
+    REDIS_DB: int = 0
+    REDIS_PASSWORD: Optional[str] = ""
+    REDIS_PREFIX: str = "msp-assistant"
+    CACHE_DEFAULT_TTL_SECONDS: int = 3600
+    COST_QUERY_CACHE_TTL_SECONDS: int = 43200
+    DASHBOARD_QUERY_CACHE_TTL_SECONDS: int = 43200
+    CACHE_WARMER_ENABLED: bool = True
     
     # AgentCore Configuration (populated by deploy.sh)
     SUPERVISOR_RUNTIME_ARN: Optional[str] = ""
+    SUPERVISOR_RUNTIME_NAME: str = "msp_supervisor_agent"
     GATEWAY_ARN: Optional[str] = ""
     GATEWAY_URL: Optional[str] = ""
     MEMORY_ID: Optional[str] = ""

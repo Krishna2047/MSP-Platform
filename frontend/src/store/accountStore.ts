@@ -33,7 +33,7 @@ export const useAccountStore = create<AccountStoreState>((set) => ({
   // before the async getAccounts() call in NavigationPanel resolves.
   selectedAccount: {
     id: 'default',
-    name: 'Default (Current MSP)',
+    name: 'Customer-POC',
     type: 'msp',
     status: 'active'
   },

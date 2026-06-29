@@ -13,6 +13,8 @@ error state instead of fabricated data.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -26,8 +28,12 @@ from statistics import mean, median, pstdev
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import boto3
+from botocore.exceptions import ClientError
 
+from app.core.config import settings
+from app.core.secrets_credential_manager import get_current_msp_account_id, get_secrets_credential_manager
 from app.core.workspace_context import get_workspace_context
+from app.services.cache_service import get_cache_service
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +47,21 @@ SUPPORTED_GROUP_BYS = {
 }
 
 TAG_DIMENSIONS = {
+    "project": "Project",
     "environment": "Environment",
+    "ownership": "Ownership",
+    "type": "Type",
     "team": "Team",
     "cost_center": "CostCenter",
+}
+
+TAG_KEY_ALIASES = {
+    "Project": ["Project", "project", "ProjectName", "project_name"],
+    "Environment": ["Environment", "environment", "Env", "env"],
+    "Ownership": ["Ownership", "ownership", "Owner", "owner"],
+    "Type": ["Type", "type"],
+    "Team": ["Team", "team"],
+    "CostCenter": ["CostCenter", "costcenter", "Cost Center", "cost_center"],
 }
 
 DRILLDOWN_DIMENSIONS = {
@@ -52,7 +70,10 @@ DRILLDOWN_DIMENSIONS = {
     "region": {"type": "DIMENSION", "key": "REGION"},
     "usage_type": {"type": "DIMENSION", "key": "USAGE_TYPE"},
     "record_type": {"type": "DIMENSION", "key": "RECORD_TYPE"},
+    "project": {"type": "TAG", "key": "Project"},
     "environment": {"type": "TAG", "key": "Environment"},
+    "ownership": {"type": "TAG", "key": "Ownership"},
+    "type": {"type": "TAG", "key": "Type"},
     "team": {"type": "TAG", "key": "Team"},
     "cost_center": {"type": "TAG", "key": "CostCenter"},
 }
@@ -64,6 +85,7 @@ REPORTS_DIR = Path(__file__).resolve().parents[2] / "generated_reports"
 class FilterSet:
     start_date: str
     end_date: str
+    display_end_date: Optional[str] = None
     granularity: str = "DAILY"
     accounts: Optional[List[str]] = None
     regions: Optional[List[str]] = None
@@ -74,48 +96,95 @@ class FilterSet:
 
 
 class CostExplorerService:
-    def __init__(self, region: str = "us-east-1", cache_minutes: int = 30):
+    def __init__(self, region: str = "us-east-1", cache_minutes: int = 60):
         self.region = region
         self.cache_minutes = cache_minutes
-        self._cache: Dict[str, Tuple[datetime, Any]] = {}
+        self._cache = get_cache_service()
         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-
-    def _session(self) -> boto3.Session:
-        workspace = get_workspace_context()
-        current = workspace.get_current_session()
-        return current or boto3.Session()
 
     def _client(self, service_name: str, region_name: Optional[str] = None):
         try:
-            return self._session().client(service_name, region_name=region_name or self.region)
+            workspace = get_workspace_context()
+            current_account = workspace.get_current_account()
+            current_session = workspace.get_current_session()
+
+            # Cost pages should read from the selected configured account when a
+            # live cross-account session exists, so account-local cost and tag
+            # data matches the sidebar selection exactly.
+            if current_account and current_account != "default" and current_session:
+                return current_session.client(service_name, region_name=region_name or self.region)
+
+            return boto3.Session().client(service_name, region_name=region_name or self.region)
         except Exception as e:
             logger.error(f"Failed to create AWS client for {service_name}: {e}")
             raise
 
+    def _configured_account_map(self) -> Dict[str, str]:
+        account_map: Dict[str, str] = {}
+        try:
+            msp_account_id = get_current_msp_account_id()
+            account_map[msp_account_id] = f"Default MSP ({msp_account_id})"
+        except Exception as exc:
+            logger.warning("Failed to resolve MSP account ID for cost labels: %s", exc)
+
+        try:
+            secrets_manager = get_secrets_credential_manager()
+            for account_name in secrets_manager.list_stored_accounts():
+                secret_name = f"msp-credentials/{account_name}"
+                response = secrets_manager._secrets_client.get_secret_value(SecretId=secret_name)
+                secret_data = json.loads(response["SecretString"])
+                account_id = str(secret_data.get("account_id") or "").strip()
+                if not account_id:
+                    continue
+                display_name = str(secret_data.get("customer_name") or account_name).strip() or account_name
+                account_map[account_id] = f"{display_name} ({account_id})"
+        except Exception as exc:
+            logger.warning("Failed to build configured account map for costs: %s", exc)
+        return account_map
+
+    def _label_account_id(self, account_id: str, account_map: Optional[Dict[str, str]] = None) -> str:
+        mapping = account_map or self._configured_account_map()
+        return mapping.get(account_id, account_id)
+
+    def _cache_scope(self) -> Dict[str, str]:
+        workspace = get_workspace_context()
+        account_name, account_id = self._selected_account_scope()
+        return {
+            "scope_account_name": account_name,
+            "scope_account_id": account_id,
+        }
+
     def _cache_key(self, **kwargs) -> str:
-        raw = json.dumps(kwargs, sort_keys=True, default=str)
+        scoped_kwargs = {
+            **self._cache_scope(),
+            **kwargs,
+        }
+        raw = json.dumps(scoped_kwargs, sort_keys=True, default=str)
         return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
-    def _is_cache_valid(self, key: str) -> bool:
-        entry = self._cache.get(key)
-        if not entry:
-            return False
-        created_at, _ = entry
-        return datetime.utcnow() - created_at < timedelta(minutes=self.cache_minutes)
+    def _cache_ttl_seconds(self, func_name: str) -> int:
+        if func_name in {"dashboard", "forecast", "anomalies", "drilldown", "comparison", "filter_options"}:
+            return int(settings.COST_QUERY_CACHE_TTL_SECONDS or settings.CACHE_DEFAULT_TTL_SECONDS or 3600)
+        return int(settings.CACHE_DEFAULT_TTL_SECONDS or 3600)
 
-    def _get_cached_or_fetch(self, key: str, fetcher):
-        if self._is_cache_valid(key):
-            return self._cache[key][1]
-        result = fetcher()
-        self._cache[key] = (datetime.utcnow(), result)
-        return result
+    def _get_cached_or_fetch(self, key: str, fetcher, func_name: str):
+        return self._cache.get_or_set(
+            "cost-explorer",
+            key,
+            fetcher,
+            ttl_seconds=self._cache_ttl_seconds(func_name),
+        )
+
+    async def _get_cached_or_fetch_async(self, key: str, fetcher, func_name: str):
+        return await asyncio.to_thread(self._get_cached_or_fetch, key, fetcher, func_name)
 
     def _normalize_dates(self, start_date: Optional[str], end_date: Optional[str], default_days: int = 90) -> Tuple[str, str]:
-        end = date.fromisoformat(end_date) if end_date else date.today()
-        start = date.fromisoformat(start_date) if start_date else end - timedelta(days=default_days)
-        if start >= end:
+        inclusive_end = date.fromisoformat(end_date) if end_date else date.today()
+        start = date.fromisoformat(start_date) if start_date else inclusive_end - timedelta(days=default_days)
+        if start > inclusive_end:
             raise ValueError("start_date must be earlier than end_date")
-        return start.isoformat(), end.isoformat()
+        exclusive_end = inclusive_end + timedelta(days=1)
+        return start.isoformat(), exclusive_end.isoformat()
 
     def _parse_list(self, value: Optional[str | List[str]]) -> Optional[List[str]]:
         if value is None:
@@ -126,19 +195,70 @@ class CostExplorerService:
         clean = [part.strip() for part in value.split(",") if part.strip()]
         return clean or None
 
+    def _selected_account_scope(self) -> Tuple[str, str]:
+        workspace = get_workspace_context()
+        selected_account_name = workspace.get_current_account()
+        if not selected_account_name:
+            return "default", "msp"
+
+        selected_account_id = workspace.get_current_account_id()
+        if selected_account_id:
+            return selected_account_name, str(selected_account_id)
+
+        try:
+            secrets_manager = get_secrets_credential_manager()
+            response = secrets_manager._secrets_client.get_secret_value(
+                SecretId=f"msp-credentials/{selected_account_name}"
+            )
+            secret_data = json.loads(response["SecretString"])
+            secret_account_id = str(secret_data.get("account_id") or "").strip()
+            if secret_account_id:
+                return selected_account_name, secret_account_id
+        except Exception as exc:
+            logger.warning(
+                "Failed to resolve selected cost scope account ID for %s: %s",
+                selected_account_name,
+                exc,
+            )
+
+        return selected_account_name, "msp"
+
+    def _implicit_scope_accounts(self) -> Optional[List[str]]:
+        workspace = get_workspace_context()
+        selected_account_name = workspace.get_current_account()
+        if not selected_account_name or selected_account_name == "default":
+            return None
+
+        # When we have a live customer session, Cost Explorer is already scoped
+        # to that exact AWS account. Adding a LINKED_ACCOUNT filter here can
+        # incorrectly zero out results for standalone/customer accounts.
+        if workspace.get_current_session():
+            return None
+
+        _, selected_account_id = self._selected_account_scope()
+        if selected_account_id == "msp":
+            return None
+        return [str(selected_account_id)]
+
     def _parse_filters(self, start_date: Optional[str] = None, end_date: Optional[str] = None, granularity: str = "DAILY", **filter_kwargs) -> FilterSet:
         start, end = self._normalize_dates(start_date, end_date, default_days=filter_kwargs.pop("default_days", 180))
+        account_filters = self._parse_list(filter_kwargs.get("accounts"))
+        implicit_scope_accounts = self._implicit_scope_accounts()
         return FilterSet(
             start_date=start,
             end_date=end,
+            display_end_date=end_date or (date.fromisoformat(end) - timedelta(days=1)).isoformat(),
             granularity=granularity,
-            accounts=self._parse_list(filter_kwargs.get("accounts")),
+            accounts=account_filters or implicit_scope_accounts,
             regions=self._parse_list(filter_kwargs.get("regions")),
             services=self._parse_list(filter_kwargs.get("services")),
             usage_types=self._parse_list(filter_kwargs.get("usage_types")),
             record_types=self._parse_list(filter_kwargs.get("record_types")),
             tags={
+                "Project": self._parse_list(filter_kwargs.get("project")) or [],
                 "Environment": self._parse_list(filter_kwargs.get("environment")) or [],
+                "Ownership": self._parse_list(filter_kwargs.get("ownership")) or [],
+                "Type": self._parse_list(filter_kwargs.get("type")) or [],
                 "Team": self._parse_list(filter_kwargs.get("team")) or [],
                 "CostCenter": self._parse_list(filter_kwargs.get("cost_center")) or [],
             },
@@ -170,6 +290,11 @@ class CostExplorerService:
     def _time_period(self, filters: FilterSet) -> Dict[str, str]:
         return {"Start": filters.start_date, "End": filters.end_date}
 
+    def _future_time_period(self, from_end_date: str, horizon_days: int) -> Dict[str, str]:
+        start_dt = date.fromisoformat(from_end_date)
+        end_dt = start_dt + timedelta(days=max(horizon_days, 1))
+        return {"Start": start_dt.isoformat(), "End": end_dt.isoformat()}
+
     def _paginate_cost_and_usage(self, **kwargs) -> List[Dict[str, Any]]:
         client = self._client("ce", region_name="us-east-1")
         token = None
@@ -184,8 +309,15 @@ class CostExplorerService:
             if not token:
                 return results
 
-    def _paginate_dimension_values(self, dimension: str, start_date: str, end_date: str) -> List[str]:
-        client = self._client("ce", region_name="us-east-1")
+    def _paginate_dimension_values(
+        self,
+        dimension: str,
+        start_date: str,
+        end_date: str,
+        filter_expression: Optional[Dict[str, Any]] = None,
+        client=None,
+    ) -> List[str]:
+        client = client or self._client("ce", region_name="us-east-1")
         token = None
         values: List[str] = []
         while True:
@@ -194,6 +326,8 @@ class CostExplorerService:
                 "Dimension": dimension,
                 "SearchString": "",
             }
+            if filter_expression:
+                params["Filter"] = filter_expression
             if token:
                 params["NextPageToken"] = token
             response = client.get_dimension_values(**params)
@@ -202,8 +336,15 @@ class CostExplorerService:
             if not token:
                 return sorted(set(values))
 
-    def _get_tag_values(self, tag_key: str, start_date: str, end_date: str) -> List[str]:
-        client = self._client("ce", region_name="us-east-1")
+    def _get_tag_values(
+        self,
+        tag_key: str,
+        start_date: str,
+        end_date: str,
+        filter_expression: Optional[Dict[str, Any]] = None,
+        client=None,
+    ) -> List[str]:
+        client = client or self._client("ce", region_name="us-east-1")
         token = None
         values: List[str] = []
         while True:
@@ -212,6 +353,8 @@ class CostExplorerService:
                 "TagKey": tag_key,
                 "SearchString": "",
             }
+            if filter_expression:
+                params["Filter"] = filter_expression
             if token:
                 params["NextPageToken"] = token
             response = client.get_tags(**params)
@@ -236,16 +379,21 @@ class CostExplorerService:
 
     def _series_rows(self, raw_results: List[Dict[str, Any]], group_by: Optional[str] = None) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
+        account_map = self._configured_account_map() if group_by == "account" else None
         for entry in raw_results:
             point_date = entry["TimePeriod"]["Start"]
             if group_by:
                 for group in entry.get("Groups", []):
                     metrics = group.get("Metrics", {})
+                    group_value = group["Keys"][0] if group.get("Keys") else "Unspecified"
+                    if group_by == "account" and group_value:
+                        group_value = self._label_account_id(group_value, account_map)
                     rows.append(
                         {
                             "date": point_date,
-                            "group": group["Keys"][0] if group.get("Keys") else "Unspecified",
+                            "group": group_value,
                             "cost": self._value_from_metric(metrics),
+                            "net_cost": self._value_from_metric(metrics, "NetUnblendedCost"),
                             "usage_quantity": self._value_from_metric(metrics, "UsageQuantity"),
                         }
                     )
@@ -256,6 +404,7 @@ class CostExplorerService:
                         {
                             "date": point_date,
                             "cost": self._value_from_metric(total),
+                            "net_cost": self._value_from_metric(total, "NetUnblendedCost"),
                             "usage_quantity": self._value_from_metric(total, "UsageQuantity"),
                         }
                     )
@@ -265,7 +414,7 @@ class CostExplorerService:
         params: Dict[str, Any] = {
             "TimePeriod": self._time_period(filters),
             "Granularity": filters.granularity,
-            "Metrics": ["UnblendedCost", "UsageQuantity"],
+            "Metrics": ["UnblendedCost", "NetUnblendedCost", "UsageQuantity"],
         }
         filter_expression = self._build_filter_expression(filters)
         if filter_expression:
@@ -274,6 +423,73 @@ class CostExplorerService:
         if clause:
             params["GroupBy"] = clause
         return self._series_rows(self._paginate_cost_and_usage(**params), group_by=group_by)
+
+    def _gross_daily_series(self, filters: FilterSet) -> List[Dict[str, Any]]:
+        if filters.record_types:
+            return self._historical_series(filters)
+
+        record_type_rows = self._historical_series(filters, group_by="record_type")
+        excluded_record_types = {"Credit", "Refund"}
+        totals: Dict[str, Dict[str, float]] = defaultdict(lambda: {"cost": 0.0, "usage_quantity": 0.0})
+        for row in record_type_rows:
+            if row.get("group") in excluded_record_types:
+                continue
+            bucket = totals[row["date"]]
+            bucket["cost"] += float(row.get("cost", 0.0))
+            bucket["usage_quantity"] += float(row.get("usage_quantity", 0.0))
+        return [
+            {
+                "date": point_date,
+                "cost": round(values["cost"], 2),
+                "usage_quantity": round(values["usage_quantity"], 2),
+            }
+            for point_date, values in sorted(totals.items())
+        ]
+
+    def _normalize_tag_key(self, value: str) -> str:
+        return "".join(ch.lower() for ch in str(value or "") if ch.isalnum())
+
+    def _resource_tag_catalog(self) -> Dict[str, List[str]]:
+        workspace = get_workspace_context()
+        current_session = workspace.get_current_session()
+        if not current_session:
+            return {}
+
+        normalized_alias_map = {
+            self._normalize_tag_key(alias): canonical
+            for canonical, aliases in TAG_KEY_ALIASES.items()
+            for alias in aliases
+        }
+        values_by_key: Dict[str, set[str]] = {canonical: set() for canonical in TAG_KEY_ALIASES}
+
+        try:
+            client = current_session.client("resourcegroupstaggingapi", region_name=self.region)
+            pagination_token = ""
+            page_count = 0
+            while True:
+                params: Dict[str, Any] = {"ResourcesPerPage": 100}
+                if pagination_token:
+                    params["PaginationToken"] = pagination_token
+                response = client.get_resources(**params)
+                for mapping in response.get("ResourceTagMappingList", []):
+                    for tag in mapping.get("Tags", []):
+                        canonical = normalized_alias_map.get(self._normalize_tag_key(tag.get("Key", "")))
+                        value = str(tag.get("Value") or "").strip()
+                        if canonical and value:
+                            values_by_key[canonical].add(value)
+                pagination_token = response.get("PaginationToken") or ""
+                page_count += 1
+                if not pagination_token or page_count >= 20:
+                    break
+        except Exception as exc:
+            logger.warning("Resource tag discovery fallback failed: %s", exc)
+            return {}
+
+        return {
+            canonical: sorted(values)
+            for canonical, values in values_by_key.items()
+            if values
+        }
 
     def _bucket_rows(self, rows: List[Dict[str, Any]], bucket: str = "month", limit: Optional[int] = None) -> List[Dict[str, Any]]:
         grouped: Dict[str, float] = defaultdict(float)
@@ -306,6 +522,56 @@ class CostExplorerService:
             }
             for name, value in sorted(totals.items(), key=lambda item: item[1], reverse=True)[:limit]
         ]
+
+    def _linked_accounts_for_filters(self, start_date: str, end_date: str) -> List[str]:
+        accounts = self._paginate_dimension_values("LINKED_ACCOUNT", start_date, end_date)
+        if accounts:
+            return accounts
+        fallback_accounts: List[str] = []
+        try:
+            current_account = self._client("sts").get_caller_identity()["Account"]
+            fallback_accounts.append(current_account)
+        except Exception as exc:
+            logger.warning("STS account lookup failed for filter options: %s", exc)
+        try:
+            org_accounts = self._client("organizations").list_accounts().get("Accounts", [])
+            fallback_accounts.extend(
+                account["Id"]
+                for account in org_accounts
+                if account.get("Status") == "ACTIVE" and account.get("Id")
+            )
+        except Exception as exc:
+            logger.warning("Organizations account lookup failed for filter options: %s", exc)
+        return sorted(set(fallback_accounts))
+
+    def _account_filter_options(self, start_date: str, end_date: str) -> List[Dict[str, str]]:
+        mapping = self._configured_account_map()
+        configured_ids = list(mapping.keys())
+        discovered_ids = self._linked_accounts_for_filters(start_date, end_date)
+        combined_ids = []
+        seen: set[str] = set()
+        for account_id in configured_ids + discovered_ids:
+            if account_id and account_id not in seen:
+                combined_ids.append(account_id)
+                seen.add(account_id)
+        return [
+            {
+                "value": account_id,
+                "label": self._label_account_id(account_id, mapping),
+            }
+            for account_id in combined_ids
+        ]
+
+    def _record_type_breakdown(self, rows: List[Dict[str, Any]]) -> Dict[str, float]:
+        totals: Dict[str, float] = defaultdict(float)
+        for row in rows:
+            totals[row["group"]] += row["cost"]
+        return totals
+
+    def _gross_cost_from_record_types(self, totals: Dict[str, float]) -> float:
+        excluded = {"Credit", "Refund"}
+        gross = sum(value for name, value in totals.items() if name not in excluded)
+        return round(gross, 2)
 
     def _group_timeseries(self, rows: List[Dict[str, Any]], top_groups: int = 6) -> List[Dict[str, Any]]:
         totals: Dict[str, float] = defaultdict(float)
@@ -358,6 +624,13 @@ class CostExplorerService:
                 "actual_spend": float(spent.get("Amount", 0.0)),
                 "forecasted_spend": float(forecasted.get("Amount", 0.0)) if forecasted else None,
             }
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code")
+            if error_code == "AccessDeniedException":
+                logger.info("Budget lookup skipped due to missing budgets permissions for current scope")
+                return {"configured": False, "error": "access_denied"}
+            logger.warning("Budget lookup failed: %s", exc)
+            return {"configured": False, "error": str(exc)}
         except Exception as exc:
             logger.warning("Budget lookup failed: %s", exc)
             return {"configured": False, "error": str(exc)}
@@ -383,6 +656,183 @@ class CostExplorerService:
             "overrun_amount": round(max(overrun, 0.0), 2),
             "overrun_risk": overrun > 0,
             "variance_percentage": round((overrun / amount * 100.0), 2) if amount else 0.0,
+        }
+
+    def _diagnostics(self, error: Optional[Exception] = None, source: str = "aws-cost-explorer") -> Dict[str, Any]:
+        error_code = None
+        if isinstance(error, ClientError):
+            error_code = error.response.get("Error", {}).get("Code")
+        return {
+            "source": source,
+            "degraded": error is not None,
+            "message": self._public_error_message(error),
+            "error_code": error_code,
+            "generated_at": datetime.utcnow().isoformat() + "Z",
+        }
+
+    def _public_error_message(self, error: Optional[Exception]) -> Optional[str]:
+        if error is None:
+            return None
+        if isinstance(error, ClientError):
+            code = error.response.get("Error", {}).get("Code", "")
+            if code == "AccessDeniedException":
+                return "Billing data is temporarily unavailable because backend billing permissions are still being initialized."
+            if code in {"DataUnavailableException", "BillExpirationException"}:
+                return "Billing data is not available for the selected time range yet."
+            return "The billing data service is temporarily unavailable."
+        message = str(error).lower()
+        if "no billing data returned" in message or "no historical billing data" in message:
+            return "No billing data was returned for the selected filters."
+        if "start_date must be earlier than end_date" in message:
+            return "Please choose a valid date range where the start date is not later than the end date."
+        if "at least 14 daily data points" in message:
+            return "More historical billing data is needed before anomaly detection can run."
+        if "unsupported" in message:
+            return "One of the requested analytics options is not supported."
+        return "Billing data is temporarily unavailable."
+
+    def _empty_filter_options(self, error: Optional[Exception] = None) -> Dict[str, Any]:
+        return {
+            "accounts": [],
+            "account_options": [],
+            "regions": [],
+            "services": [],
+            "usage_types": [],
+            "record_types": [],
+            "project": [],
+            "environment": [],
+            "ownership": [],
+            "type": [],
+            "team": [],
+            "cost_center": [],
+            "presets": [
+                {"id": "last-7", "label": "Last 7 days"},
+                {"id": "last-30", "label": "Last 30 days"},
+                {"id": "last-90", "label": "Last 90 days"},
+                {"id": "month-to-date", "label": "Month to date"},
+            ],
+            "comparison_dimensions": list(SUPPORTED_GROUP_BYS.keys()),
+            "drilldown_dimensions": list(DRILLDOWN_DIMENSIONS.keys()),
+            "diagnostics": self._diagnostics(error, source="aws-cost-explorer-filter-options"),
+        }
+
+    def _empty_dashboard_data(self, start_date: Optional[str] = None, end_date: Optional[str] = None, error: Optional[Exception] = None) -> Dict[str, Any]:
+        start, end = self._normalize_dates(start_date, end_date, default_days=180)
+        diagnostics = self._diagnostics(error, source="aws-cost-explorer-dashboard")
+        return {
+            "summary": {
+                "total_cost": 0.0,
+                "net_cost": 0.0,
+                "credits_applied": 0.0,
+                "cost_basis": "gross-before-credits",
+                "average_daily": 0.0,
+                "change": {"absolute": 0.0, "percentage": 0.0, "direction": "stable"},
+                "trend": "stable",
+                "period": {"start": start, "end": end_date or (date.fromisoformat(end) - timedelta(days=1)).isoformat()},
+                "budget": {"configured": False},
+                "source": diagnostics["source"],
+            },
+            "timeseries": [],
+            "monthly_timeseries": [],
+            "stacked_timeseries": {"service": [], "account": [], "region": []},
+            "by_service": [],
+            "by_account": [],
+            "by_region": [],
+            "by_usage_type": [],
+            "by_record_type": [],
+            "by_environment": [],
+            "by_team": [],
+            "budget_vs_actual": {
+                "budget_amount": None,
+                "actual_total": 0.0,
+                "net_total": 0.0,
+                "credits_applied": 0.0,
+                "forecasted_budget_spend": None,
+                "variance": None,
+            },
+            "insights": [],
+            "diagnostics": diagnostics,
+        }
+
+    def _empty_forecast(
+        self,
+        horizon_days: int,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        group_by: Optional[str] = None,
+        error: Optional[Exception] = None,
+    ) -> Dict[str, Any]:
+        _, end = self._normalize_dates(start_date, end_date, default_days=180)
+        forecast_dates = self._forecast_dates(end, horizon_days)
+        diagnostics = self._diagnostics(error, source="aws-cost-explorer-forecast")
+        base: Dict[str, Any] = {
+            "source": diagnostics["source"],
+            "forecast_horizon_days": horizon_days,
+            "confidence_score": 0.0,
+            "predicted_total": 0.0,
+            "aws_total_forecast": None,
+            "aws_forecast_meta": None,
+            "projection_windows": {"7d": 0.0, "30d": 0.0, "90d": 0.0, "yearly_projection": 0.0},
+            "model_metadata": {
+                "method": "unavailable",
+                "window_days": 0,
+                "daily_average": 0.0,
+                "trend_slope": 0.0,
+                "weekly_seasonality_strength": 0.0,
+                "mape": 0.0,
+                "confidence_score": 0.0,
+            },
+            "budget_projection": {"configured": False},
+            "diagnostics": diagnostics,
+        }
+        if group_by:
+            base["group_by"] = group_by
+            base["series"] = []
+            return base
+        base["points"] = [{"date": point_date, "forecast": 0.0, "lower": 0.0, "upper": 0.0} for point_date in forecast_dates]
+        return base
+
+    def _empty_anomalies(self, error: Optional[Exception] = None) -> Dict[str, Any]:
+        return {
+            "summary": {"count": 0, "critical": 0, "high": 0, "medium": 0, "baseline_average": 0.0},
+            "timeline": [],
+            "anomalies": [],
+            "source": "aws-cost-explorer-anomalies",
+            "diagnostics": self._diagnostics(error, source="aws-cost-explorer-anomalies"),
+        }
+
+    def _empty_drilldown(self, path: Optional[str] = None, error: Optional[Exception] = None) -> Dict[str, Any]:
+        requested_path = [segment.strip() for segment in (path or "service,account,region").split(",") if segment.strip()]
+        return {
+            "path": requested_path,
+            "nodes": [],
+            "links": [],
+            "treemap": [],
+            "table": [],
+            "breadcrumbs": [{"id": item, "label": item.replace("_", " ").title()} for item in requested_path],
+            "diagnostics": self._diagnostics(error, source="aws-cost-explorer-drilldown"),
+        }
+
+    def _empty_comparison(
+        self,
+        compare_by: str,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        error: Optional[Exception] = None,
+    ) -> Dict[str, Any]:
+        start, end = self._normalize_dates(start_date, end_date, default_days=30)
+        start_dt = date.fromisoformat(start)
+        end_dt = date.fromisoformat(end)
+        span_days = max(1, (end_dt - start_dt).days)
+        previous_start = (start_dt - timedelta(days=span_days)).isoformat()
+        return {
+            "compare_by": compare_by,
+            "current_period": {"start": start, "end": end_date or (end_dt - timedelta(days=1)).isoformat()},
+            "previous_period": {"start": previous_start, "end": (start_dt - timedelta(days=1)).isoformat()},
+            "items": [],
+            "waterfall": [],
+            "summary": {"current_total": 0.0, "previous_total": 0.0, "delta_total": 0.0},
+            "diagnostics": self._diagnostics(error, source="aws-cost-explorer-comparison"),
         }
 
     def _ensemble_forecast(self, values: List[float], horizon: int) -> Tuple[List[float], List[Tuple[float, float]], Dict[str, Any]]:
@@ -489,21 +939,87 @@ class CostExplorerService:
             for name, value in sorted(grouped.items(), key=lambda item: item[1], reverse=True)[:3]
         ]
 
-    async def get_filter_options(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
+    async def get_filter_options(self, start_date: Optional[str], end_date: Optional[str], **filter_kwargs) -> Dict[str, Any]:
         try:
-            start, end = self._normalize_dates(start_date, end_date, default_days=365)
-            cache_key = self._cache_key(func="filter_options", start=start, end=end)
+            start, end = self._normalize_dates(start_date, end_date, default_days=180)
+            scoped_filters = self._parse_filters(
+                start_date=start_date,
+                end_date=end_date,
+                default_days=180,
+                **filter_kwargs,
+            )
+            cache_key = self._cache_key(
+                func="filter_options",
+                start=start,
+                end=end,
+                granularity=scoped_filters.granularity,
+                accounts=scoped_filters.accounts,
+                regions=scoped_filters.regions,
+                services=scoped_filters.services,
+                usage_types=scoped_filters.usage_types,
+                record_types=scoped_filters.record_types,
+                tags=scoped_filters.tags,
+            )
+            filter_expression = self._build_filter_expression(scoped_filters)
 
             def fetch():
+                diagnostics = self._diagnostics(source="aws-cost-explorer-filter-options")
+                account_options = self._account_filter_options(start, end)
+                workspace = get_workspace_context()
+                using_selected_customer_session = bool(workspace.get_current_account_id())
+                ce_client = self._client("ce", region_name="us-east-1")
+                fetchers = {
+                    "regions": lambda: self._paginate_dimension_values("REGION", start, end, filter_expression, client=ce_client),
+                    "services": lambda: self._paginate_dimension_values("SERVICE", start, end, filter_expression, client=ce_client),
+                    "usage_types": lambda: self._paginate_dimension_values("USAGE_TYPE", start, end, filter_expression, client=ce_client),
+                    "record_types": lambda: self._paginate_dimension_values("RECORD_TYPE", start, end, filter_expression, client=ce_client),
+                    "project": lambda: self._get_tag_values("Project", start, end, filter_expression, client=ce_client),
+                    "environment": lambda: self._get_tag_values("Environment", start, end, filter_expression, client=ce_client),
+                    "ownership": lambda: self._get_tag_values("Ownership", start, end, filter_expression, client=ce_client),
+                    "type": lambda: self._get_tag_values("Type", start, end, filter_expression, client=ce_client),
+                    "team": lambda: self._get_tag_values("Team", start, end, filter_expression, client=ce_client),
+                    "cost_center": lambda: self._get_tag_values("CostCenter", start, end, filter_expression, client=ce_client),
+                }
+                results: Dict[str, Any] = {}
+                max_workers = min(len(fetchers), 8)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = {name: executor.submit(fetcher) for name, fetcher in fetchers.items()}
+                    for name, future in futures.items():
+                        results[name] = future.result()
+
+                resource_tag_catalog = self._resource_tag_catalog()
+                tag_field_map = {
+                    "project": "Project",
+                    "environment": "Environment",
+                    "ownership": "Ownership",
+                    "type": "Type",
+                    "team": "Team",
+                    "cost_center": "CostCenter",
+                }
+                for result_key, canonical_key in tag_field_map.items():
+                    resource_values = resource_tag_catalog.get(canonical_key, [])
+                    ce_values = results.get(result_key, []) or []
+                    merged_values = sorted(set(ce_values) | set(resource_values))
+                    if merged_values:
+                        results[result_key] = merged_values
+
+                logger.info(
+                    "Cost filter options resolved for scope=%s selected_session=%s tags=%s",
+                    self._selected_account_scope(),
+                    using_selected_customer_session,
+                    {
+                        "project": len(results.get("project", []) or []),
+                        "environment": len(results.get("environment", []) or []),
+                        "ownership": len(results.get("ownership", []) or []),
+                        "type": len(results.get("type", []) or []),
+                        "team": len(results.get("team", []) or []),
+                        "cost_center": len(results.get("cost_center", []) or []),
+                    },
+                )
                 return {
-                    "accounts": self._paginate_dimension_values("LINKED_ACCOUNT", start, end),
-                    "regions": self._paginate_dimension_values("REGION", start, end),
-                    "services": self._paginate_dimension_values("SERVICE", start, end),
-                    "usage_types": self._paginate_dimension_values("USAGE_TYPE", start, end),
-                    "record_types": self._paginate_dimension_values("RECORD_TYPE", start, end),
-                    "environment": self._get_tag_values("Environment", start, end),
-                    "team": self._get_tag_values("Team", start, end),
-                    "cost_center": self._get_tag_values("CostCenter", start, end),
+                    "accounts": [item["value"] for item in account_options],
+                    "account_options": account_options,
+                    **results,
                     "presets": [
                         {"id": "last-7", "label": "Last 7 days"},
                         {"id": "last-30", "label": "Last 30 days"},
@@ -512,29 +1028,26 @@ class CostExplorerService:
                     ],
                     "comparison_dimensions": list(SUPPORTED_GROUP_BYS.keys()),
                     "drilldown_dimensions": list(DRILLDOWN_DIMENSIONS.keys()),
+                    "diagnostics": diagnostics,
                 }
 
-            return self._get_cached_or_fetch(cache_key, fetch)
+            return await self._get_cached_or_fetch_async(cache_key, fetch, "filter_options")
         except Exception as e:
-            logger.warning(f"AWS filter options API failed ({e}), returning demo options")
-            return {
-                "accounts": [{"id": "account1", "name": "Production"}],
-                "regions": [{"id": "ap-northeast-2", "name": "ap-northeast-2"}],
-                "services": [{"id": "Amazon EC2", "name": "EC2"}, {"id": "Amazon RDS", "name": "RDS"}, {"id": "Amazon S3", "name": "S3"}],
-                "usage_types": [{"id": "On-Demand", "name": "On-Demand"}],
-                "record_types": [{"id": "Usage", "name": "Usage"}],
-                "environment": [{"id": "Production", "name": "Production"}],
-                "team": [{"id": "DevOps", "name": "DevOps"}],
-                "cost_center": [],
-                "presets": [
-                    {"id": "last-7", "label": "Last 7 days"},
-                    {"id": "last-30", "label": "Last 30 days"},
-                    {"id": "last-90", "label": "Last 90 days"},
-                    {"id": "month-to-date", "label": "Month to date"},
-                ],
-                "comparison_dimensions": list(SUPPORTED_GROUP_BYS.keys()),
-                "drilldown_dimensions": list(DRILLDOWN_DIMENSIONS.keys()),
-            }
+            logger.warning("AWS filter options API failed: %s", e)
+            return self._empty_filter_options(e)
+
+    async def prewarm_default_views(self, start_date: Optional[str] = None, end_date: Optional[str] = None, **filter_kwargs) -> None:
+        try:
+            await asyncio.gather(
+                self.get_filter_options(start_date, end_date, accounts=filter_kwargs.get("accounts")),
+                self.get_forecast(7, start_date=start_date, end_date=end_date, **filter_kwargs),
+                self.get_forecast(30, start_date=start_date, end_date=end_date, **filter_kwargs),
+                self.get_forecast(90, start_date=start_date, end_date=end_date, **filter_kwargs),
+                self.get_drilldown(start_date=start_date, end_date=end_date, path="service,account,region", **filter_kwargs),
+                return_exceptions=True,
+            )
+        except Exception as exc:
+            logger.info("Cost view prewarm skipped: %s", exc)
 
     async def get_dashboard_data(self, start_date: Optional[str] = None, end_date: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
         try:
@@ -542,20 +1055,26 @@ class CostExplorerService:
             cache_key = self._cache_key(func="dashboard", **filters.__dict__)
 
             def fetch():
-                daily_series = self._historical_series(filters)
+                diagnostics = self._diagnostics(source="aws-cost-explorer-dashboard")
+                daily_series = self._gross_daily_series(filters)
                 if not daily_series:
-                    raise ValueError("No billing data returned for the selected filters")
+                    return self._empty_dashboard_data(filters.start_date, filters.display_end_date)
 
+                raw_daily_series = self._historical_series(filters)
                 service_rows = self._historical_series(filters, group_by="service")
                 account_rows = self._historical_series(filters, group_by="account")
                 region_rows = self._historical_series(filters, group_by="region")
-                usage_rows = self._historical_series(filters, group_by="usage_type")
-                record_rows = self._historical_series(filters, group_by="record_type")
-                environment_rows = self._historical_series(filters, group_by="environment")
-                team_rows = self._historical_series(filters, group_by="team")
+                record_type_rows = self._historical_series(filters, group_by="record_type")
                 month_series = self._bucket_rows(daily_series, bucket="month")
 
-                total_cost = round(sum(item["cost"] for item in daily_series), 2)
+                net_total_cost = round(sum(item.get("net_cost", item["cost"]) for item in raw_daily_series), 2)
+                record_type_totals = self._record_type_breakdown(record_type_rows)
+                total_cost = (
+                    self._gross_cost_from_record_types(record_type_totals)
+                    if not filters.record_types
+                    else round(sum(item["cost"] for item in daily_series), 2)
+                )
+                credits_applied = round(max(total_cost - net_total_cost, 0.0), 2)
                 average_daily = round(total_cost / max(len(daily_series), 1), 2)
                 midpoint = max(1, len(daily_series) // 2)
                 current_period = sum(item["cost"] for item in daily_series[midpoint:])
@@ -566,10 +1085,13 @@ class CostExplorerService:
                 return {
                     "summary": {
                         "total_cost": total_cost,
+                        "net_cost": net_total_cost,
+                        "credits_applied": credits_applied,
+                        "cost_basis": "gross-before-credits" if not filters.record_types else "filtered-selection",
                         "average_daily": average_daily,
                         "change": change,
                         "trend": change["direction"],
-                        "period": {"start": filters.start_date, "end": filters.end_date},
+                        "period": {"start": filters.start_date, "end": filters.display_end_date or filters.end_date},
                         "budget": budget,
                         "source": "aws-cost-explorer",
                     },
@@ -583,13 +1105,15 @@ class CostExplorerService:
                     "by_service": self._aggregate_groups(service_rows, limit=10),
                     "by_account": self._aggregate_groups(account_rows, limit=10),
                     "by_region": self._aggregate_groups(region_rows, limit=10),
-                    "by_usage_type": self._aggregate_groups(usage_rows, limit=10),
-                    "by_record_type": self._aggregate_groups(record_rows, limit=10),
-                    "by_environment": self._aggregate_groups(environment_rows, limit=8),
-                    "by_team": self._aggregate_groups(team_rows, limit=8),
+                    "by_usage_type": [],
+                    "by_record_type": self._aggregate_groups(record_type_rows, limit=10),
+                    "by_environment": [],
+                    "by_team": [],
                     "budget_vs_actual": {
                         "budget_amount": budget.get("amount"),
                         "actual_total": total_cost,
+                        "net_total": net_total_cost,
+                        "credits_applied": credits_applied,
                         "forecasted_budget_spend": budget.get("forecasted_spend"),
                         "variance": round(total_cost - float(budget.get("amount", 0.0)), 2) if budget.get("configured") else None,
                     },
@@ -603,12 +1127,13 @@ class CostExplorerService:
                             "value": (self._aggregate_groups(account_rows, limit=1) or [{"name": "N/A", "value": 0.0}])[0],
                         },
                     ],
+                    "diagnostics": diagnostics,
                 }
 
-            return self._get_cached_or_fetch(cache_key, fetch)
+            return await self._get_cached_or_fetch_async(cache_key, fetch, "dashboard")
         except Exception as e:
-            logger.warning(f"AWS Cost Explorer API failed ({e}), returning demo data for UI")
-            return self._demo_dashboard_data(start_date, end_date)
+            logger.warning("AWS Cost Explorer analytics failed: %s", e)
+            return self._empty_dashboard_data(start_date, end_date, e)
 
     async def get_forecast(self, horizon_days: int = 30, start_date: Optional[str] = None, end_date: Optional[str] = None, group_by: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
         try:
@@ -616,30 +1141,52 @@ class CostExplorerService:
             cache_key = self._cache_key(func="forecast", horizon_days=horizon_days, group_by=group_by, **filters.__dict__)
 
             def fetch():
+                diagnostics = self._diagnostics(source="aws-cost-explorer-and-ensemble-statistical")
                 ce_client = self._client("ce", region_name="us-east-1")
                 filter_expression = self._build_filter_expression(filters)
                 aws_forecast_total = None
                 aws_forecast_meta = None
                 try:
-                    ce_forecast = ce_client.get_cost_forecast(
-                        TimePeriod=self._time_period(filters),
-                        Metric="UNBLENDED_COST",
-                        Granularity="DAILY",
-                        PredictionIntervalLevel=80,
-                        Filter=filter_expression or {},
-                    )
-                    aws_forecast_total = float(Decimal(ce_forecast["Total"]["Amount"]))
-                    aws_forecast_meta = {
-                        "mean_value": float(Decimal(ce_forecast["MeanValue"])),
-                        "prediction_interval_lower_bound": float(Decimal(ce_forecast["PredictionIntervalLowerBound"])),
-                        "prediction_interval_upper_bound": float(Decimal(ce_forecast["PredictionIntervalUpperBound"])),
+                    forecast_params: Dict[str, Any] = {
+                        "TimePeriod": self._future_time_period(filters.end_date, horizon_days),
+                        "Metric": "UNBLENDED_COST",
+                        "Granularity": "DAILY",
+                        "PredictionIntervalLevel": 80,
                     }
+                    if filter_expression:
+                        forecast_params["Filter"] = filter_expression
+                    ce_forecast = ce_client.get_cost_forecast(**forecast_params)
+                    total_block = ce_forecast.get("Total") or {}
+                    aws_forecast_total = float(Decimal(total_block.get("Amount", "0")))
+
+                    forecast_points = ce_forecast.get("ForecastResultsByTime") or []
+                    if forecast_points:
+                        mean_values = [
+                            float(Decimal(point.get("MeanValue", "0")))
+                            for point in forecast_points
+                            if point.get("MeanValue") is not None
+                        ]
+                        lower_bounds = [
+                            float(Decimal(point.get("PredictionIntervalLowerBound", "0")))
+                            for point in forecast_points
+                            if point.get("PredictionIntervalLowerBound") is not None
+                        ]
+                        upper_bounds = [
+                            float(Decimal(point.get("PredictionIntervalUpperBound", "0")))
+                            for point in forecast_points
+                            if point.get("PredictionIntervalUpperBound") is not None
+                        ]
+                        aws_forecast_meta = {
+                            "mean_value": round(sum(mean_values) / max(len(mean_values), 1), 2),
+                            "prediction_interval_lower_bound": round(sum(lower_bounds), 2) if lower_bounds else 0.0,
+                            "prediction_interval_upper_bound": round(sum(upper_bounds), 2) if upper_bounds else 0.0,
+                        }
                 except Exception as exc:
                     logger.warning("AWS native forecast unavailable: %s", exc)
 
-                raw_rows = self._historical_series(filters, group_by=group_by)
+                raw_rows = self._historical_series(filters, group_by=group_by) if group_by else self._gross_daily_series(filters)
                 if not raw_rows:
-                    raise ValueError("No historical billing data available for forecasting")
+                    return self._empty_forecast(horizon_days, filters.start_date, filters.display_end_date, group_by=group_by)
 
                 forecast_dates = self._forecast_dates(filters.end_date, horizon_days)
                 budget = self._budget_snapshot()
@@ -681,6 +1228,7 @@ class CostExplorerService:
                         "aws_total_forecast": aws_forecast_total,
                         "aws_forecast_meta": aws_forecast_meta,
                         "series": series,
+                        "diagnostics": diagnostics,
                     }
 
                 values = [row["cost"] for row in raw_rows]
@@ -697,6 +1245,7 @@ class CostExplorerService:
                     "aws_total_forecast": aws_forecast_total,
                     "aws_forecast_meta": aws_forecast_meta,
                     "budget_projection": self._project_budget_risk(predicted_total, budget),
+                    "diagnostics": diagnostics,
                     "points": [
                         {
                             "date": forecast_dates[idx],
@@ -708,20 +1257,10 @@ class CostExplorerService:
                     ],
                 }
 
-            return self._get_cached_or_fetch(cache_key, fetch)
+            return await self._get_cached_or_fetch_async(cache_key, fetch, "forecast")
         except Exception as e:
-            logger.warning(f"AWS forecast API failed ({e}), returning demo forecast")
-            end = date.fromisoformat(end_date) if end_date else date.today()
-            start = date.fromisoformat(start_date) if start_date else end - timedelta(days=180)
-            forecast_dates = [(start + timedelta(days=i)).isoformat() for i in range(1, horizon_days + 1)]
-            demo_points = [{"date": d, "forecast": 160 + (i % 30), "lower": 150 + (i % 30), "upper": 170 + (i % 30)} for i, d in enumerate(forecast_dates)]
-            return {
-                "source": "demo-data",
-                "forecast_horizon_days": horizon_days,
-                "confidence_score": 0.75,
-                "predicted_total": 4800.0,
-                "points": demo_points,
-            }
+            logger.warning("AWS forecast API failed: %s", e)
+            return self._empty_forecast(horizon_days, start_date, end_date, group_by=group_by, error=e)
 
     async def get_anomalies(self, start_date: Optional[str] = None, end_date: Optional[str] = None, severity: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
         try:
@@ -729,9 +1268,10 @@ class CostExplorerService:
             cache_key = self._cache_key(func="anomalies", severity=severity, **filters.__dict__)
 
             def fetch():
-                rows = self._historical_series(filters)
+                diagnostics = self._diagnostics(source="rolling-weekday-baseline-statistics")
+                rows = self._gross_daily_series(filters)
                 if len(rows) < 14:
-                    raise ValueError("At least 14 daily data points are required for anomaly detection")
+                    return self._empty_anomalies()
 
                 service_rows = self._historical_series(filters, group_by="service")
                 account_rows = self._historical_series(filters, group_by="account")
@@ -788,17 +1328,13 @@ class CostExplorerService:
                     "timeline": [{"date": item["date"], "severity": item["severity"], "delta": item["delta"]} for item in anomalies],
                     "anomalies": anomalies,
                     "source": "rolling-weekday-baseline-statistics",
+                    "diagnostics": diagnostics,
                 }
 
-            return self._get_cached_or_fetch(cache_key, fetch)
+            return await self._get_cached_or_fetch_async(cache_key, fetch, "anomalies")
         except Exception as e:
-            logger.warning(f"AWS anomalies API failed ({e}), returning empty anomalies")
-            return {
-                "summary": {"count": 0, "critical": 0, "high": 0, "medium": 0, "baseline_average": 150.0},
-                "timeline": [],
-                "anomalies": [],
-                "source": "demo-data",
-            }
+            logger.warning("AWS anomalies API failed: %s", e)
+            return self._empty_anomalies(e)
 
     async def get_drilldown(self, start_date: Optional[str] = None, end_date: Optional[str] = None, path: Optional[str] = None, **filter_kwargs) -> Dict[str, Any]:
         try:
@@ -810,6 +1346,7 @@ class CostExplorerService:
             cache_key = self._cache_key(func="drilldown", path=requested_path, **filters.__dict__)
 
             def fetch():
+                diagnostics = self._diagnostics(source="aws-cost-explorer-drilldown")
                 params: Dict[str, Any] = {
                     "TimePeriod": self._time_period(filters),
                     "Granularity": "MONTHLY",
@@ -837,6 +1374,8 @@ class CostExplorerService:
                         for idx, key in enumerate(keys[: len(requested_path)]):
                             label = requested_path[idx]
                             value = key or "Unspecified"
+                            if label == "account" and value != "Unspecified":
+                                value = self._label_account_id(value)
                             row[label] = value
                             node_totals[value] += cost
                             if idx > 0:
@@ -861,17 +1400,13 @@ class CostExplorerService:
                     "treemap": treemap,
                     "table": rows[:200],
                     "breadcrumbs": [{"id": item, "label": item.replace("_", " ").title()} for item in requested_path],
+                    "diagnostics": diagnostics,
                 }
 
-            return self._get_cached_or_fetch(cache_key, fetch)
+            return await self._get_cached_or_fetch_async(cache_key, fetch, "drilldown")
         except Exception as e:
-            logger.warning(f"AWS drilldown API failed ({e}), returning demo drilldown")
-            return {
-                "path": (path or "service,account,region").split(","),
-                "current": [],
-                "nodes": [],
-                "source": "demo-data",
-            }
+            logger.warning("AWS drilldown API failed: %s", e)
+            return self._empty_drilldown(path, e)
 
     async def get_comparison(self, start_date: Optional[str] = None, end_date: Optional[str] = None, compare_by: str = "service", **filter_kwargs) -> Dict[str, Any]:
         try:
@@ -890,6 +1425,7 @@ class CostExplorerService:
             cache_key = self._cache_key(func="comparison", compare_by=compare_by, current=current_filters.__dict__, previous=previous_filters.__dict__)
 
             def fetch():
+                diagnostics = self._diagnostics(source="aws-cost-explorer-comparison")
                 current_rows = self._historical_series(current_filters, group_by=compare_by)
                 previous_rows = self._historical_series(previous_filters, group_by=compare_by)
                 current_totals: Dict[str, float] = defaultdict(float)
@@ -917,8 +1453,8 @@ class CostExplorerService:
                 items.sort(key=lambda item: abs(item["delta"]), reverse=True)
                 return {
                     "compare_by": compare_by,
-                    "current_period": {"start": filters.start_date, "end": filters.end_date},
-                    "previous_period": {"start": previous_start, "end": previous_end},
+                    "current_period": {"start": filters.start_date, "end": filters.display_end_date or (date.fromisoformat(filters.end_date) - timedelta(days=1)).isoformat()},
+                    "previous_period": {"start": previous_start, "end": (date.fromisoformat(previous_end) - timedelta(days=1)).isoformat()},
                     "items": items,
                     "waterfall": self._comparison_waterfall(items),
                     "summary": {
@@ -926,17 +1462,13 @@ class CostExplorerService:
                         "previous_total": round(sum(previous_totals.values()), 2),
                         "delta_total": round(sum(current_totals.values()) - sum(previous_totals.values()), 2),
                     },
+                    "diagnostics": diagnostics,
                 }
 
-            return self._get_cached_or_fetch(cache_key, fetch)
+            return await self._get_cached_or_fetch_async(cache_key, fetch, "comparison")
         except Exception as e:
-            logger.warning(f"AWS comparison API failed ({e}), returning demo comparison")
-            return {
-                "compare_by": compare_by,
-                "items": [],
-                "summary": {"current_total": 0.0, "previous_total": 0.0, "delta_total": 0.0},
-                "source": "demo-data",
-            }
+            logger.warning("AWS comparison API failed: %s", e)
+            return self._empty_comparison(compare_by, start_date, end_date, e)
 
     async def get_cost_summary(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
         dashboard = await self.get_dashboard_data(start_date=start_date, end_date=end_date)
@@ -999,6 +1531,9 @@ class CostExplorerService:
         return {
             "summary": {
                 "total_cost": 15234.56,
+                "net_cost": 14984.56,
+                "credits_applied": 250.0,
+                "cost_basis": "gross-before-credits",
                 "average_daily": 169.27,
                 "change": {"value": 234.56, "percentage": 2.5, "direction": "up"},
                 "trend": "up",
@@ -1016,7 +1551,7 @@ class CostExplorerService:
             "by_record_type": [{"name": "Usage", "value": 15234.56, "percentage": 100}],
             "by_environment": [{"name": "Production", "value": 9000, "percentage": 59}],
             "by_team": [{"name": "DevOps", "value": 7000, "percentage": 45.9}],
-            "budget_vs_actual": {"budget_amount": None, "actual_total": 15234.56, "forecasted_budget_spend": None, "variance": None},
+            "budget_vs_actual": {"budget_amount": None, "actual_total": 15234.56, "net_total": 14984.56, "credits_applied": 250.0, "forecasted_budget_spend": None, "variance": None},
             "insights": [{"title": "Largest service", "value": {"name": "EC2", "value": 5234.56, "percentage": 34.3}},
                          {"title": "Largest account", "value": {"name": "Production", "value": 9140.84, "percentage": 60}}],
         }

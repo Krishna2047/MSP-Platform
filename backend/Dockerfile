@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
 
 # App code
 COPY backend/app ./app
+COPY scripts/monitoring_runner.py ./scripts/monitoring_runner.py
 
 # Security: non-root user
 RUN adduser -D -u 1000 appuser && chown -R appuser:appuser /app
@@ -28,4 +29,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD ["python", "-c", "import requests; requests.get('http://localhost:8000/health', timeout=5)"]
 
 # Backend is thin orchestration layer - no OTEL instrumentation needed
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# Use a small multi-worker default so one long-lived streaming request does not
+# monopolize the entire API surface under light concurrent traffic.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-2}"]

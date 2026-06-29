@@ -318,6 +318,21 @@ The system will clear cached MCP clients and reconnect with new credentials.
         with self._lock:
             self._last_credentials_metadata = None
         self._clear_mcp_caches()
+
+    def set_account_reference(self, account_name: Optional[str]) -> bool:
+        """Set only the logical selected account without requiring live STS credentials.
+
+        This is useful for payer-side billing views where we still need to scope
+        Cost Explorer calls to a selected linked account even when a customer
+        session is not currently attached.
+        """
+        if account_name is None or account_name in {"default", "Default (Current MSP)"}:
+            _ctx_account.set(None)
+            _ctx_credentials.set(None)
+            return True
+        _ctx_account.set(account_name)
+        _ctx_credentials.set(None)
+        return True
         logger.info("Cleared workspace context - using MSP account")
     
     def _credentials_changed(self, account_name: str, new_credentials: Dict) -> bool:

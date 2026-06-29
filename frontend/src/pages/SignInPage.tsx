@@ -1,11 +1,9 @@
 import React, { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
-import AppLayoutToolbar from '@cloudscape-design/components/app-layout';
 import Form from '@cloudscape-design/components/form';
 import SpaceBetween from '@cloudscape-design/components/space-between';
 import Button from '@cloudscape-design/components/button';
 import Header from '@cloudscape-design/components/header';
-import Container from '@cloudscape-design/components/container';
 import Alert from '@cloudscape-design/components/alert';
 import FormField from '@cloudscape-design/components/form-field';
 import Input from '@cloudscape-design/components/input';
@@ -160,142 +158,154 @@ function SignInPage() {
   };
 
   return (
-    <AppLayoutToolbar
-      content={
-        <Form
-          actions={
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={handleCancel}>
-                Cancel
-              </Button>
-              <Button 
-                variant="primary" 
-                onClick={passwordChangeRequired ? handlePasswordChange : handleSignIn}
-              >
-                {passwordChangeRequired ? 'Change password' : 'Sign in'}
-              </Button>
-            </SpaceBetween>
-          }
-          header={
-            <Header 
-              description="Sign in to your account to continue." 
-              variant="h1"
-            >
-              AWS MSP Smart Agent Assist
-            </Header>
-          }
-        >
-          <Container
+    <div className="platform-auth-shell">
+      <section className="platform-auth-brand">
+        <p className="platform-page__eyebrow" style={{ color: '#89b7ff' }}>Enterprise FinOps Workspace</p>
+        <h1>AWS MSP Smart Agent Assist</h1>
+        <p>
+          Monitor spend, automate reporting, investigate incidents, and collaborate with an AI-assisted cloud operations workspace designed for managed service teams.
+        </p>
+        <div className="platform-auth-metrics">
+          <div className="platform-auth-metric">
+            <div className="platform-auth-metric__value">Multi-account</div>
+            <div className="platform-auth-metric__label">Manage customer environments and shared MSP views from one console.</div>
+          </div>
+          <div className="platform-auth-metric">
+            <div className="platform-auth-metric__value">Live analytics</div>
+            <div className="platform-auth-metric__label">Cost, security, and infrastructure telemetry surfaced in one place.</div>
+          </div>
+          <div className="platform-auth-metric">
+            <div className="platform-auth-metric__value">Workflow-ready</div>
+            <div className="platform-auth-metric__label">Approvals, alerts, exports, and automations tied to account context.</div>
+          </div>
+          <div className="platform-auth-metric">
+            <div className="platform-auth-metric__value">Operator-focused</div>
+            <div className="platform-auth-metric__label">Premium, low-friction UX for finance, security, and cloud engineering teams.</div>
+          </div>
+        </div>
+      </section>
+
+      <section className="platform-auth-panel">
+        <div className="platform-auth-form-shell">
+          <Form
+            actions={
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" onClick={handleCancel}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={passwordChangeRequired ? handlePasswordChange : handleSignIn}
+                >
+                  {passwordChangeRequired ? 'Change password' : 'Sign in'}
+                </Button>
+              </SpaceBetween>
+            }
             header={
               <Header
-                description="Enter your credentials to authenticate with Amazon Cognito."
-                variant="h2"
+                description="Sign in with your Amazon Cognito account to access billing, monitoring, alerts, and AI workflows."
+                variant="h1"
               >
-                Account credentials
+                Welcome back
               </Header>
             }
           >
-              <SpaceBetween size="l">
-                {signInError && (
-                  <Alert type="error" dismissible onDismiss={() => setSignInError('')}>
-                    {signInError}
-                  </Alert>
-                )}
-                
-                {!passwordChangeRequired && (
-                  <Alert type="info">
-                    Don't have an account? Contact your administrator to request access.
-                  </Alert>
-                )}
-                
-                {passwordChangeRequired && (
-                  <Alert type="warning" header="Password change required">
-                    This is your first sign-in. Please create a new password.
-                  </Alert>
-                )}
-                
-                {!passwordChangeRequired ? (
-                  <>
-              <FormField
-                constraintText="Use a valid email format."
-                description="Enter the email address associated with your account."
-                label="Email address"
-                errorText={formErrors.email}
-              >
-                <Input
-                  placeholder="user@example.com"
-                  type="email"
-                  value={formData.email}
-                  onChange={({ detail }) => {
-                    setFormData({ ...formData, email: detail.value });
-                    if (formErrors.email) {
-                      setFormErrors({ ...formErrors, email: '' });
-                    }
-                  }}
-                />
-              </FormField>
-              <FormField
-                constraintText="Password is case sensitive."
-                description="Enter your account password."
-                label="Password"
-                errorText={formErrors.password}
-              >
-                <Input
-                  placeholder="Enter your password"
-                  type="password"
-                  value={formData.password}
-                  onChange={({ detail }) => {
-                    setFormData({ ...formData, password: detail.value });
-                    if (formErrors.password) {
-                      setFormErrors({ ...formErrors, password: '' });
-                    }
-                  }}
-                />
-              </FormField>
-                    <SpaceBetween direction="horizontal" size="xs">
-                      <Link variant="primary" onFollow={handleForgotPassword}>
-                        Forgot password?
-                      </Link>
-                    </SpaceBetween>
-                  </>
-                ) : (
-                  <>
-                    <FormField
-                      label="New password"
-                      description="Must be at least 8 characters"
-                      constraintText="Password requirements: Min 8 characters"
-                    >
-                      <Input
-                        placeholder="Enter new password"
-                        type="password"
-                        value={newPasswordData.password}
-                        onChange={({ detail }) => 
-                          setNewPasswordData({ ...newPasswordData, password: detail.value })
+            <SpaceBetween size="l">
+              {signInError && (
+                <Alert type="error" dismissible onDismiss={() => setSignInError('')}>
+                  {signInError}
+                </Alert>
+              )}
+
+              {!passwordChangeRequired && (
+                <Alert type="info">
+                  Need access? Contact your MSP platform administrator to provision a Cognito account.
+                </Alert>
+              )}
+
+              {passwordChangeRequired && (
+                <Alert type="warning" header="Password change required">
+                  This is your first sign-in. Create a new password to activate your account.
+                </Alert>
+              )}
+
+              {!passwordChangeRequired ? (
+                <>
+                  <FormField
+                    constraintText="Use a valid email format."
+                    description="Enter the email address associated with your workspace access."
+                    label="Email address"
+                    errorText={formErrors.email}
+                  >
+                    <Input
+                      placeholder="user@example.com"
+                      type="email"
+                      value={formData.email}
+                      onChange={({ detail }) => {
+                        setFormData({ ...formData, email: detail.value });
+                        if (formErrors.email) {
+                          setFormErrors({ ...formErrors, email: '' });
                         }
-                      />
-                    </FormField>
-                    <FormField
-                      label="Confirm new password"
-                    >
-                      <Input
-                        placeholder="Confirm new password"
-                        type="password"
-                        value={newPasswordData.confirm}
-                        onChange={({ detail }) => 
-                          setNewPasswordData({ ...newPasswordData, confirm: detail.value })
+                      }}
+                    />
+                  </FormField>
+                  <FormField
+                    constraintText="Password is case sensitive."
+                    description="Enter your account password."
+                    label="Password"
+                    errorText={formErrors.password}
+                  >
+                    <Input
+                      placeholder="Enter your password"
+                      type="password"
+                      value={formData.password}
+                      onChange={({ detail }) => {
+                        setFormData({ ...formData, password: detail.value });
+                        if (formErrors.password) {
+                          setFormErrors({ ...formErrors, password: '' });
                         }
-                      />
-                    </FormField>
-                  </>
-                )}
+                      }}
+                    />
+                  </FormField>
+                  <SpaceBetween direction="horizontal" size="xs">
+                    <Link variant="primary" onFollow={handleForgotPassword}>
+                      Forgot password?
+                    </Link>
+                  </SpaceBetween>
+                </>
+              ) : (
+                <>
+                  <FormField
+                    label="New password"
+                    description="Must be at least 8 characters."
+                    constraintText="Use a strong password with a mix of characters."
+                  >
+                    <Input
+                      placeholder="Enter new password"
+                      type="password"
+                      value={newPasswordData.password}
+                      onChange={({ detail }) =>
+                        setNewPasswordData({ ...newPasswordData, password: detail.value })
+                      }
+                    />
+                  </FormField>
+                  <FormField label="Confirm new password">
+                    <Input
+                      placeholder="Confirm new password"
+                      type="password"
+                      value={newPasswordData.confirm}
+                      onChange={({ detail }) =>
+                        setNewPasswordData({ ...newPasswordData, confirm: detail.value })
+                      }
+                    />
+                  </FormField>
+                </>
+              )}
             </SpaceBetween>
-          </Container>
-        </Form>
-      }
-      contentType="form"
-      navigationHide
-      toolsHide
-    />
+          </Form>
+        </div>
+      </section>
+    </div>
   );
 }
 
